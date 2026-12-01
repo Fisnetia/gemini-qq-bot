@@ -89,8 +89,53 @@ pub struct AgyAuxConfig {
     pub home: PathBuf,
     pub workspace: PathBuf,
     pub model: String,
-    /// Rotate the aux conversation after this many answered jobs.
+    /// Rotate the aux conversation after this many delivered jobs.
     pub turn_limit: i64,
+}
+
+/// Marks an aux call as abandoned if its future is dropped before it
+/// finishes.
+///
+/// Callers wrap aux calls in their own `tokio::time::timeout` (the digest
+/// budget is at most 25 s, consolidation 120 s, against our 150 s), and
+/// a timeout drops the `ask` future mid-poll. Before this guard existed a
+/// dropped call skipped every line after its `.await`: the job was never
+/// counted, the session never rotated, and the half-finished generation
+/// kept running in the same conversation. In production one aux
+/// conversation absorbed 1169 prompts in three days with an average
+/// context of ~158k tokens per request (2026-11-13 to 11-16).
+struct AbandonGuard {
+    flag: Arc<AtomicBool>,
+    armed: bool,
+}
+
+impl AbandonGuard {
+    fn arm(flag: &Arc<AtomicBool>) -> Self {
+        Self {
+            flag: Arc::clone(flag),
+            armed: true,
+        }
+    }
+
+    /// The call ran to completion (success or error): nothing to clean up.
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for AbandonGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.flag.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Whether the next job must start in a fresh conversation: the previous
+/// call was abandoned mid-generation, or the conversation has taken its
+/// full share of jobs.
+fn needs_fresh_session(previous_abandoned: bool, delivered: i64, turn_limit: i64) -> bool {
+    previous_abandoned || delivered >= turn_limit.max(1)
 }
 
 /// The session-driving seam: production drives a real resident session,
@@ -103,7 +148,12 @@ trait AuxDriver: Send + std::fmt::Debug {
 struct ResidentDriver {
     config: AgyAuxConfig,
     session: Option<ResidentSession>,
+    /// Jobs delivered into the current conversation, counted at delivery so
+    /// a call its caller abandons still counts toward rotation.
     turns: i64,
+    /// Set by [`AbandonGuard`] when a call's future is dropped before it
+    /// finished; read and cleared by the next call.
+    abandoned: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for ResidentDriver {
@@ -121,6 +171,7 @@ impl ResidentDriver {
             config,
             session: None,
             turns: 0,
+            abandoned: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -172,6 +223,32 @@ impl ResidentDriver {
 #[async_trait]
 impl AuxDriver for ResidentDriver {
     async fn ask(&mut self, prompt: &str, timeout: Duration) -> Result<String, ErrorClass> {
+        let previous_abandoned = self.abandoned.swap(false, Ordering::Relaxed);
+        if self.session.is_some()
+            && needs_fresh_session(previous_abandoned, self.turns, self.config.turn_limit)
+        {
+            if previous_abandoned {
+                // The abandoned answer may still be generating; stop it so it
+                // does not keep spending quota on a reply nobody will read.
+                if let Some(session) = self.session.as_ref() {
+                    let _ = session.interrupt_generation(Duration::from_secs(3)).await;
+                }
+            }
+            self.drop_session().await;
+        }
+        let guard = AbandonGuard::arm(&self.abandoned);
+        let result = self.ask_in_session(prompt, timeout).await;
+        guard.disarm();
+        result
+    }
+}
+
+impl ResidentDriver {
+    async fn ask_in_session(
+        &mut self,
+        prompt: &str,
+        timeout: Duration,
+    ) -> Result<String, ErrorClass> {
         self.ensure_session().await?;
         let session = self.session.as_ref().expect("session ensured");
         let receipt = match session.deliver(prompt).await {
@@ -181,6 +258,8 @@ impl AuxDriver for ResidentDriver {
                 return Err(ErrorClass::Unavailable);
             }
         };
+        self.turns += 1;
+        let session = self.session.as_ref().expect("session ensured");
         let deadline = tokio::time::Instant::now() + timeout;
         let mut settle = SettleTracker::default();
         loop {
@@ -208,12 +287,7 @@ impl AuxDriver for ResidentDriver {
                 }
             }
             if settle.observe(parsed.events.len(), answer.as_deref()) {
-                self.turns += 1;
-                let answer = answer.expect("settled answer");
-                if self.turns >= self.config.turn_limit.max(1) {
-                    self.drop_session().await;
-                }
-                return Ok(answer);
+                return Ok(answer.expect("settled answer"));
             }
         }
     }
@@ -319,6 +393,48 @@ mod tests {
         let prompts = prompts.lock().unwrap();
         assert!(prompts[0].starts_with(SUMMARY_SYSTEM));
         assert!(prompts[0].ends_with("fold this"));
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+
+    /// The production failure: the caller's `tokio::time::timeout` drops the
+    /// call mid-poll, and that must still leave a mark for the next call.
+    #[tokio::test]
+    async fn a_call_dropped_by_its_callers_timeout_is_marked_abandoned() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let call = {
+            let flag = Arc::clone(&flag);
+            async move {
+                let guard = AbandonGuard::arm(&flag);
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+                guard.disarm();
+            }
+        };
+        let outcome = tokio::time::timeout(Duration::from_millis(20), call).await;
+        assert!(outcome.is_err(), "调用方超时应当取消调用");
+        assert!(flag.load(Ordering::Relaxed), "被取消的调用必须留下标记");
+    }
+
+    #[tokio::test]
+    async fn a_call_that_finishes_leaves_no_mark() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let guard = AbandonGuard::arm(&flag);
+        tokio::task::yield_now().await;
+        guard.disarm();
+        assert!(!flag.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_fresh_session_follows_an_abandoned_call_or_a_full_conversation() {
+        assert!(!needs_fresh_session(false, 0, 20));
+        assert!(!needs_fresh_session(false, 19, 20));
+        assert!(needs_fresh_session(false, 20, 20), "满额后下一次必须换会话");
+        assert!(needs_fresh_session(true, 1, 20), "上一次被放弃就换会话");
+        // A non-positive limit still rotates after every job rather than never.
+        assert!(needs_fresh_session(false, 1, 0));
     }
 }
 
