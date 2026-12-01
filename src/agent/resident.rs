@@ -359,6 +359,22 @@ impl Drop for ResidentSession {
     }
 }
 
+/// One bootstrap at a time per Agy home.
+///
+/// Agy 1.5 signs in and rewrites `settings.json` on every launch. Several TUIs
+/// starting together against the same home race on that: one of them can sit on
+/// "Signing in..." for good, which the bootstrap loop then reports as an
+/// unrecognised screen. Holding this gate from spawn until the idle prompt (or
+/// failure) keeps the launches apart without limiting how many sessions run.
+fn bootstrap_gate(home: &Path) -> Arc<tokio::sync::Mutex<()>> {
+    static GATES: std::sync::LazyLock<Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>> =
+        std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+    let mut gates = GATES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    Arc::clone(gates.entry(home.to_path_buf()).or_default())
+}
+
 impl ResidentSession {
     /// Spawn the TUI and walk onboarding until the idle prompt appears.
     pub async fn spawn(
@@ -366,6 +382,8 @@ impl ResidentSession {
         group_id: &str,
         reader: Arc<dyn StepReader>,
     ) -> Result<Self, ResidentError> {
+        let gate = bootstrap_gate(&config.home);
+        let _bootstrap = gate.lock().await;
         let audit = Arc::new(Mutex::new(Vec::new()));
         let screen = Arc::new(Mutex::new(Vec::new()));
 
