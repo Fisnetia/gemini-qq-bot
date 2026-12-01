@@ -209,6 +209,7 @@ pub async fn call_search(
 ) -> Value {
     let query = args
         .get("query")
+        .or_else(|| args.get("keyword"))
         .and_then(Value::as_str)
         .unwrap_or_default()
         .trim()

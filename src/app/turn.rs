@@ -355,7 +355,7 @@ fn retry_arm_due(job_is_retry: bool, group_opted_in: bool) -> bool {
 
 fn first_turn_nudge_prompt(channel: crate::config::OutputChannel) -> &'static str {
     if channel.is_mcp() {
-        "本轮还没有调用 submit_reply。请立即调用 submit_reply 提交本轮结果，turn_token 照抄契约卡。"
+        "本轮还没有调用 submit_reply。请立即调用 call_mcp_tool (ServerName: \"gemini-qq\", ToolName: \"submit_reply\") 提交本轮结果，turn_token 照抄契约卡。"
     } else {
         "本轮还没有按契约给出 JSON。请立即只回复一个契约 JSON 对象。"
     }
