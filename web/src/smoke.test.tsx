@@ -15,14 +15,6 @@ const persona = {
 
 const payloads: Record<string, unknown> = {
   "/api/v1/settings": {
-    aux: {
-      mode: "agy",
-      enabled: false,
-      base_url: "http://host.docker.internal:18088",
-      model: "hy3",
-      session_header: "X-Aux-Session",
-      api_key_set: false,
-    },
     runtime: { session_rotation_enabled: true, quota_degradation_enabled: true },
     engine: { model: "gemini-3.8-flash", effort: "low" },
   },
@@ -31,7 +23,20 @@ const payloads: Record<string, unknown> = {
   },
   "/api/v1/status": {
     bot_id: "2000000001",
-    health: { production_ready: true, blockers: [], aux: { ready: true, error: null } },
+    health: {
+      production_ready: true,
+      blockers: [],
+      aux: { ready: true, error: null },
+      proxy_enabled: true,
+      proxy: {
+        process_running: true,
+        api_ok: true,
+        vps_node_ok: true,
+        selected_node: "tokyo-1-tuic",
+        last_error: null,
+        restarts: 0,
+      },
+    },
     groups: 2,
     lanes: [],
     pending_messages: 0,
@@ -150,6 +155,7 @@ describe("console shell", () => {
 
     // Dashboard renders from the canned status/quota/settings.
     expect(await screen.findByText("生产就绪")).toBeTruthy();
+    expect(await screen.findByText(/tokyo-1-tuic（VPS 固定）/)).toBeTruthy();
     expect(await screen.findByText(/93\.5%/)).toBeTruthy();
 
     // Tab wiring: five tabs, tablist semantics, selected state follows.
@@ -188,9 +194,11 @@ describe("console shell", () => {
     expect(puts[1].url).toBe("/api/v1/persona/private");
     expect(puts[1].body.persona).toBe("私聊人设");
 
-    // Settings: agy mode is explained, gateway starts disabled.
+    // Settings: the engine and runtime switches render; the removed aux
+    // gateway form is gone with its API.
     fireEvent.click(screen.getByRole("tab", { name: "设置" }));
-    expect(await screen.findByText(/自动落到/)).toBeTruthy();
+    expect(await screen.findByText("运行开关")).toBeTruthy();
+    expect(screen.queryByText(/网关/)).toBeNull();
     const modelSelect = screen.getByRole("combobox", { name: "主模型" }) as HTMLSelectElement;
     expect(modelSelect.value).toBe("gemini-3.8-flash");
     expect(await screen.findByText(/gemini-3\.8-flash-high/)).toBeTruthy();

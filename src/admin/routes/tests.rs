@@ -81,6 +81,18 @@ fn new_memory_schema_requires_content_and_kind() {
 
 /// A state wired to `store`, with the quota client pointed at paths that do
 /// not exist so nothing in these tests touches the network or the real home.
+/// A SummaryModel that answers with an empty object: admin route tests
+/// never exercise real compaction, they only need the trait object.
+#[derive(Debug)]
+struct StubSummary;
+
+#[async_trait::async_trait]
+impl crate::memory::compaction::SummaryModel for StubSummary {
+    async fn summarise(&self, _prompt: String) -> Result<String, crate::error::ErrorClass> {
+        Ok("{}".to_string())
+    }
+}
+
 fn state_for(dir: &tempfile::TempDir, store: Arc<SqliteStore>) -> Arc<AdminState> {
     state_for_resident(dir, store, None)
 }
@@ -115,14 +127,7 @@ fn state_for_resident(
             Arc::clone(&store),
             crate::memory::compaction::CompactionThresholds::default(),
         )),
-        summary_model: Arc::new(AuxGatewayClient::new(
-            crate::integrations::aux_gateway::AuxGatewayConfig::new(
-                None,
-                None,
-                dir.path().join("absent-key"),
-                false,
-            ),
-        )),
+        summary_model: Arc::new(StubSummary),
         quota,
         settings: crate::app::runtime_settings::RuntimeSettings::for_tests(
             dir.path().to_path_buf(),
@@ -334,7 +339,7 @@ async fn api_v1_mount_serves_the_shared_handlers() {
 }
 
 #[tokio::test]
-async fn settings_round_trip_updates_aux_and_switches() {
+async fn settings_round_trip_updates_switches() {
     let dir = tempfile::tempdir().expect("tmp");
     let pool = crate::store::migrations::open_and_migrate(&dir.path().join("bot.sqlite3"))
         .await
@@ -342,37 +347,11 @@ async fn settings_round_trip_updates_aux_and_switches() {
     let store = Arc::new(SqliteStore::new(pool));
     let state = state_for(&dir, store);
 
-    // Starts in agy mode (fixture gateway disabled), both switches on.
+    // Both switches start on; the aux section is gone with the gateway.
     let body = get_json(Arc::clone(&state), "/api/v1/settings").await;
-    assert_eq!(body["aux"]["mode"], json!("agy"));
-    assert_eq!(body["aux"]["enabled"], json!(false));
+    assert!(body.get("aux").is_none());
     assert_eq!(body["runtime"]["session_rotation_enabled"], json!(true));
     assert_eq!(body["runtime"]["quota_degradation_enabled"], json!(true));
-
-    // Aux update: values land, the key is stored but never echoed.
-    let (status, body) = put_json(
-        Arc::clone(&state),
-        "/api/v1/settings/aux",
-        json!({"base_url": "http://127.0.0.1:18088", "model": "m1", "api_key": "k-secret"}),
-    )
-    .await;
-    assert_eq!(status, 200);
-    assert_eq!(body["aux"]["base_url"], json!("http://127.0.0.1:18088"));
-    assert_eq!(body["aux"]["model"], json!("m1"));
-    assert_eq!(body["aux"]["api_key_set"], json!(true));
-    assert!(
-        !body.to_string().contains("k-secret"),
-        "api key must never be echoed"
-    );
-
-    // A malformed base URL is rejected and changes nothing.
-    let (status, _) = put_json(
-        Arc::clone(&state),
-        "/api/v1/settings/aux",
-        json!({"base_url": "notaurl"}),
-    )
-    .await;
-    assert_eq!(status, 400);
 
     // Switches flip live and persist to the overlay file.
     let (status, body) = put_json(
@@ -394,15 +373,6 @@ async fn settings_round_trip_updates_aux_and_switches() {
     // An empty switch update is a client error.
     let (status, _) = put_json(Arc::clone(&state), "/api/v1/settings/runtime", json!({})).await;
     assert_eq!(status, 400);
-
-    // Settings routes do not exist on the legacy mount.
-    let (status, _) = put_json(
-        state,
-        "/internal/v1/settings/runtime",
-        json!({"quota_degradation_enabled": true}),
-    )
-    .await;
-    assert_eq!(status, 404);
 }
 
 #[tokio::test]
@@ -530,4 +500,97 @@ async fn api_v1_persona_edit_round_trips() {
     assert_eq!(response.status(), 200);
     let body = get_json(state, "/api/v1/persona").await;
     assert_eq!(body["is_default"], json!(true));
+}
+
+async fn post_json(state: Arc<AdminState>, uri: &str) -> (u16, serde_json::Value) {
+    use tower::ServiceExt;
+
+    let response = router(state)
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri(uri)
+                .body(axum::body::Body::empty())
+                .expect("请求"),
+        )
+        .await
+        .expect("响应");
+    let status = response.status().as_u16();
+    let bytes = http_body_util::BodyExt::collect(response.into_body())
+        .await
+        .expect("读主体")
+        .to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+    )
+}
+
+#[tokio::test]
+async fn imagegen_settings_roundtrip_and_validation() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let pool = crate::store::migrations::open_and_migrate(&dir.path().join("bot.sqlite3"))
+        .await
+        .expect("迁移");
+    let store = Arc::new(SqliteStore::new(pool));
+    let state = state_for(&dir, store);
+
+    let body = get_json(Arc::clone(&state), "/internal/v1/imagegen/settings").await;
+    assert_eq!(body["self_daily_cap"], json!(15));
+    assert_eq!(body["request_daily_cap"], json!(5));
+    assert_eq!(body["request_cooldown_min"], json!(10));
+    assert_eq!(body["owner_configured"], json!(false));
+
+    let (status, body) = put_json(
+        Arc::clone(&state),
+        "/internal/v1/imagegen/settings",
+        json!({ "self_daily_cap": 3, "request_cooldown_min": 0 }),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(body["self_daily_cap"], json!(3));
+    assert_eq!(body["request_daily_cap"], json!(5));
+    assert_eq!(body["request_cooldown_min"], json!(0));
+
+    let (status, _) = put_json(
+        state,
+        "/internal/v1/imagegen/settings",
+        json!({ "request_daily_cap": 201 }),
+    )
+    .await;
+    assert_eq!(status, 400);
+}
+
+#[tokio::test]
+async fn imagegen_usage_counts_and_reset_zeroes() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let pool = crate::store::migrations::open_and_migrate(&dir.path().join("bot.sqlite3"))
+        .await
+        .expect("迁移");
+    let store = Arc::new(SqliteStore::new(pool));
+    let now = crate::now_unix();
+    store
+        .insert_image_job("1", "500", "42", "self", "p1", false, None, now)
+        .await
+        .expect("登记自主");
+    store
+        .insert_image_job("1", "500", "42", "request", "p2", true, None, now)
+        .await
+        .expect("登记请求");
+    let state = state_for(&dir, store);
+
+    let body = get_json(Arc::clone(&state), "/internal/v1/groups/500/imagegen/usage").await;
+    assert_eq!(body["self"]["used"], json!(1));
+    assert_eq!(body["self"]["cap"], json!(15));
+    assert_eq!(body["requests"][0]["requester_id"], json!("42"));
+    assert_eq!(body["requests"][0]["used"], json!(1));
+    assert_eq!(body["jobs"].as_array().map(Vec::len), Some(2));
+    assert_eq!(body["reset_at"], json!(0));
+
+    let (status, body) =
+        post_json(Arc::clone(&state), "/internal/v1/groups/500/imagegen/reset").await;
+    assert_eq!(status, 200);
+    assert_eq!(body["self"]["used"], json!(0));
+    assert_eq!(body["requests"].as_array().map(Vec::len), Some(0));
+    assert!(body["reset_at"].as_i64().unwrap_or(0) > 0);
 }

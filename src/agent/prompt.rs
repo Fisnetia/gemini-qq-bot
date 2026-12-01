@@ -39,19 +39,20 @@ pub struct PromptMessage {
     pub received_at: i64,
 }
 
-/// Image descriptions produced by the gate for the current batch.
+/// The current batch's pictures, made visible to the agent herself.
 ///
-/// The agent never receives image bytes. The gate looks at every picture once and
-/// writes the result of that look here as text, so the agent reads a description instead
-/// of decoding pixels — cheaper, and it keeps image bytes out of the conversation.
+/// Each line names one picture: either an `@path` to a staged file she opens
+/// herself, or — for a sticker her library already holds — the stored
+/// description, so a picture she knows costs no second look.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PromptImages {
     /// One line per image, already ordered and referenced by `mN`.
     pub lines: Vec<String>,
     /// Images that could not be fetched, decoded or tagged.
     pub unavailable: usize,
-    /// Hashes of the pictures the model was shown this batch. It is the only set a
-    /// sticker op may name, so a model cannot reach the library by guessing.
+    /// Hashes of the sticker pictures resolved this batch: ones she was shown
+    /// plus ones already in her library. It is the only set a sticker op may
+    /// name, so a model cannot reach the library by guessing.
     pub sticker_hashes: Vec<String>,
     /// Per-stage loss counters for the audit trail. The prompt never sees
     /// these; they exist so an image incident is diagnosable after the fact
@@ -155,6 +156,10 @@ pub struct PromptBatch {
     /// batch. `None` unless this batch is the first claim after a drain
     /// (or the summary landed late, after that claim already left).
     pub flood_background: Option<String>,
+    /// Spontaneous-topic card (schema v1): this batch exists because the
+    /// engine asked her to open on a topic after a long silence. Rendered as
+    /// its own block ahead of the batch. `None` on human-triggered batches.
+    pub spontaneous: Option<crate::pipeline::scheduler::SpontaneousBrief>,
     /// MCP output channel: this turn's submission token, rendered into the
     /// contract card so the model can present it to `submit_reply`. `None`
     /// on the text channel, where the card renders in its text form.
@@ -347,6 +352,17 @@ pub fn render(batch: &PromptBatch) -> String {
         out.push_str(background.trim());
         out.push_str("\n\n");
     }
+    if let Some(brief) = &batch.spontaneous {
+        out.push_str("# 自发话题\n");
+        out.push_str(
+            "群里安静了一阵，这一轮是你主动挑起话题，不是在回答谁。围绕下面这个话题，像群友随口起话那样自然地开个头：不要提系统、触发机制或安静了多久这类幕后信息，也不要说「没人说话」之类的话。要是你觉得这个话题实在不合时宜、或者现在开口很怪，可以按契约 should_reply=false 什么都不发——沉默也完全可以。\n",
+        );
+        out.push_str(&format!("话题：{}", brief.topic.trim()));
+        if !brief.angle.trim().is_empty() {
+            out.push_str(&format!("\n切入角度：{}", brief.angle.trim()));
+        }
+        out.push_str("\n\n");
+    }
     out.push_str("# 待处理消息\n");
     if batch.messages.is_empty() {
         out.push_str("（无）\n");
@@ -414,9 +430,9 @@ pub fn render(batch: &PromptBatch) -> String {
     if image_count > 0 {
         out.push_str("\n# 图片\n");
         if batch.images.lines.is_empty() {
-            out.push_str("这批图片没有拿到可用描述；不可根据占位符推测内容，也不要说它们模糊或看不清，就当没发过。\n");
+            out.push_str("这批图片没能取到文件；不可根据占位符推测内容，也不要说它们模糊或看不清，就当没发过。\n");
         } else {
-            out.push_str("图片已由前置识别为文字描述，你不需要也无法直接读图：\n");
+            out.push_str("每行末尾 @ 后面是图片文件路径，图就在那里，直接打开看：\n");
             for line in &batch.images.lines {
                 out.push_str("- ");
                 out.push_str(line);
@@ -425,14 +441,15 @@ pub fn render(batch: &PromptBatch) -> String {
         }
         if batch.images.unavailable > 0 {
             out.push_str(&format!(
-                "另有 {} 张图片未能识别：不要评价它们（不要说糊、暗、看不清），不要推断其内容，就当它们不存在。\n",
+                "另有 {} 张图片没能取到：不要评价它们（不要说糊、暗、看不清），不要推断其内容，就当它们不存在。\n",
                 batch.images.unavailable
             ));
         }
         if batch.images.lines.iter().any(|l| l.contains("表情 #")) {
             out.push_str(
                 "看到带「表情 #xxxxxxxx」的图时，用 call_mcp_tool 调 sticker_keep 决定收不收：\n\
-                 verdict 用 self 就是收进你的表情库（以后能发），用 ignore 就是以后不再问你这张。\n\
+                 verdict 用 self 就是收进你的表情库（以后能发），收的时候带上 description：你自己写的一句短描述（30 字内，写清画的是谁、什么表情动作、图里的文字），以后就靠它找这张。\n\
+                 用 ignore 就是以后不再问你这张。标了「库里已有」的已经在库里，不用再收。\n\
                  只收你自己喜欢、真的会拿来用的；不置可否就不调，它会先待在缓存里。\n",
             );
         }
@@ -483,7 +500,7 @@ pub const CONTRACT_CARD: &str = "# 合约速记（照此输出）\n\
 - 不想说：{\"should_reply\":false}，其余字段可省。\n\
 - 闲聊轮次默认带一张表情：sticker_ops 里 send 本轮候选中的一张，跟在话后面发；正经答题、气氛严肃、或上一轮刚发过才免。只发一张，不要连发。\n\
 - reply_parts 最多 8 段、合计 ≤1000 字、纯文本无 CQ 码；逐段引用才写对象形，quote_echo 逐字摘自目标原文（≤8 字）。\n\
-- ref 只用本批出现过的 m/h 编号、u 别名与 mem_ 记忆键，不编造；memory_ops 只用于纠错，update 必须带 memory_ref。\n\
+- ref 只用本批出现过的 m/h 编号、u 别名与 mem_ 记忆键，不编造；memory_ops 用于记录与纠错，update / retire 必须带 memory_ref。\n\
 - 时间以本轮标注为准：提示词顶部的「现在」是本轮组批时刻，消息行首的 [HH:MM] 是那条消息的到达时刻。不要自己推算或编造时间、日期、星期。\n\
 - 可以戳一下：poke_ref 填本批某个 speaker_ref，系统会替你戳他一下（打招呼、催他回话、开个玩笑）。一轮最多一个，should_reply 必须为 true；想纯戳不说话就 reply_parts 留空、只带 poke_ref 和贴纸。别连戳，也别拿来骚扰人。";
 

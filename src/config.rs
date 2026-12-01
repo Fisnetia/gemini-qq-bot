@@ -15,25 +15,52 @@ use crate::error::{BotError, BotResult};
 
 /// Default internal admin API bind address (inside the container).
 pub const DEFAULT_ADMIN_BIND: &str = "0.0.0.0:8080";
-/// Default Aux gateway base url.
-pub const DEFAULT_AUX_BASE_URL: &str = "http://host.docker.internal:18088";
-/// The only model the group bot may use for preflight, folding and vision.
-///
-/// `hy3` is free at the gateway (credit 0.0), reads images, and passed all three
-/// jobs: cadence verdicts, memory folding, and image tagging. There is no fallback
-/// and no other permitted value: a config that names something else refuses to
-/// start rather than silently costing money.
-pub const DEFAULT_AUX_MODEL: &str = "hy3";
-/// Default name of the gateway's sticky-session header (see
-/// `integrations::aux_gateway`). Configurable because the name is part of
-/// the gateway's own protocol, not of this client.
-pub const DEFAULT_AUX_SESSION_HEADER: &str = "X-Aux-Session";
 /// Default Agy model id (unverified against the real CLI, see README).
 pub const DEFAULT_AGY_MODEL: &str = "gemini-3.8-flash";
 /// Default Agy binary path inside the bot container.
 pub const DEFAULT_AGY_BIN: &str = "/opt/agy/agy";
 /// Default Mihomo binary path inside the bot container.
 pub const DEFAULT_MIHOMO_BIN: &str = "/opt/mihomo/mihomo";
+
+/// Tunables for the spontaneous-topic engine (`[spontaneous]` in bot.toml).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SpontaneousConfig {
+    /// Master switch: one flag stops the whole engine.
+    pub enabled: bool,
+    /// Most successful topic openings per group per day.
+    pub daily_cap: u32,
+    /// Most attempts (openings + declines) per group per day.
+    pub max_attempts: u32,
+    /// Local hour the quiet window starts (inclusive). Asia/Shanghai.
+    pub quiet_start_hour: u32,
+    /// Local hour the quiet window ends (exclusive).
+    pub quiet_end_hour: u32,
+    /// Shortest silence (minutes) before an opening is considered; the day's
+    /// actual threshold is picked deterministically in [min, max] per group.
+    pub silence_min_minutes: i64,
+    /// Longest silence (minutes) in that per-day range.
+    pub silence_max_minutes: i64,
+    /// Retained so existing config files still parse; no longer consulted.
+    /// Since 2026-11-12 the pace gate is a whitelist in the engine itself:
+    /// only `normal` and `lively` groups get spontaneous openings.
+    pub exclude_addressed_only: bool,
+}
+
+impl Default for SpontaneousConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            daily_cap: 2,
+            max_attempts: 3,
+            quiet_start_hour: 1,
+            quiet_end_hour: 8,
+            silence_min_minutes: 45,
+            silence_max_minutes: 120,
+            exclude_addressed_only: true,
+        }
+    }
+}
 
 /// Non-secret, file backed tunables. Loaded from `bot.toml` when present.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -63,6 +90,10 @@ pub struct FileConfig {
     pub memory_context_budget: usize,
     /// Memory compactor daily cap, including manual runs.
     pub compaction_daily_limit: u32,
+    /// Spontaneous-topic engine (schema v1): she may open a topic of her own
+    /// after a long silence. See [`SpontaneousConfig`].
+    #[serde(default)]
+    pub spontaneous: SpontaneousConfig,
     /// Per-group cap on agent calls started within any rolling hour.
     ///
     /// A fuse against runaway loops, not a pacing tool: when a group reaches the
@@ -169,6 +200,7 @@ impl Default for FileConfig {
             mihomo_proxy_port: 7890,
             memory_context_budget: 4_000,
             compaction_daily_limit: 10,
+            spontaneous: SpontaneousConfig::default(),
             hourly_call_budget: 60,
             flood_enabled: true,
             conversation_turn_limit: 35,
@@ -221,8 +253,6 @@ pub struct Config {
     pub admin_bind: String,
     pub admin_token: String,
     pub db_path: PathBuf,
-    pub aux_base_url: String,
-    pub aux_api_key_file: PathBuf,
     /// Built web console directory (`WEB_DIST`). When set and populated,
     /// the admin listener also serves the console under `/console/`.
     pub web_dist: Option<PathBuf>,
@@ -230,14 +260,30 @@ pub struct Config {
     pub event_webhook_url: Option<String>,
     /// HMAC secret for webhook signatures (`EVENT_WEBHOOK_SECRET`).
     pub event_webhook_secret: Option<String>,
-    pub aux_model: String,
-    pub aux_enabled: bool,
-    pub aux_session_header: String,
     pub media_origins: Vec<String>,
     pub media_max_bytes: u64,
     pub media_max_pixels: u64,
     /// Where sticker bytes live. Empty disables the library entirely.
     pub sticker_dir: PathBuf,
+    /// Where generated pictures land before delivery (imagegen executor output).
+    pub imagegen_dir: PathBuf,
+    /// The agy binary the imagegen executor runs. Deliberately separate from
+    /// `agy_bin`: the resident's pinned version cannot generate pictures
+    /// (1.5.2 hangs in the image subagent; 1.5.5 works — 2026-11-11 smoke).
+    pub imagegen_bin: PathBuf,
+    /// The imagegen executor's own agy home: no tool-guard hooks (the
+    /// resident's guard bans subagents, image generation included), scoped
+    /// file permissions. Provisioned by `deploy/imagegen/provision.sh`.
+    pub imagegen_home: PathBuf,
+    /// Which imagegen backend draws first: "web" (the Gemini web worker)
+    /// or "agy". The web backend falls back to agy on any failure.
+    pub imagegen_backend: String,
+    /// Base URL of the web imagegen worker (host-side service).
+    pub imagegen_web_url: String,
+    /// Bearer token for the web imagegen worker, when it sets one.
+    pub imagegen_web_token: Option<String>,
+    /// Where the persona reference sheet and character card live.
+    pub persona_dir: PathBuf,
     /// Root for per-group Agy project directories (each holds that group's AGENTS.md).
     pub agy_projects_dir: PathBuf,
     pub agy_bin: PathBuf,
@@ -337,28 +383,6 @@ impl Config {
         let event_webhook_url = env("EVENT_WEBHOOK_URL");
         let event_webhook_secret = env("EVENT_WEBHOOK_SECRET");
 
-        let aux_base_url = env("AUX_BASE_URL").unwrap_or_else(|| DEFAULT_AUX_BASE_URL.to_string());
-        if !aux_base_url.starts_with("http://") && !aux_base_url.starts_with("https://") {
-            return Err(BotError::Config("AUX_BASE_URL 必须是 http(s) URL".into()));
-        }
-        let aux_api_key_file = PathBuf::from(
-            env("AUX_API_KEY_FILE").unwrap_or_else(|| "/run/secrets/aux_api_key".to_string()),
-        );
-        let aux_model = env("AUX_MODEL").unwrap_or_else(|| DEFAULT_AUX_MODEL.to_string());
-        let aux_enabled = env("AUX_ENABLED")
-            .map(|v| {
-                matches!(
-                    v.trim().to_ascii_lowercase().as_str(),
-                    "1" | "true" | "yes" | "on"
-                )
-            })
-            .unwrap_or(false);
-
-        let aux_session_header = env("AUX_SESSION_HEADER")
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| DEFAULT_AUX_SESSION_HEADER.to_string());
-
         let media_origins = match env("SNOWLUMA_MEDIA_ORIGINS") {
             Some(raw) => raw
                 .split(',')
@@ -377,6 +401,20 @@ impl Config {
         // as the database so a backup of /data captures both halves.
         let sticker_dir =
             PathBuf::from(env("STICKER_DIR").unwrap_or_else(|| "/data/stickers".to_string()));
+        let imagegen_dir =
+            PathBuf::from(env("IMAGEGEN_DIR").unwrap_or_else(|| "/data/imagegen".to_string()));
+        let imagegen_bin = PathBuf::from(
+            env("IMAGEGEN_AGY_BIN").unwrap_or_else(|| "/data/agy-img-bin/agy".to_string()),
+        );
+        let imagegen_home = PathBuf::from(
+            env("IMAGEGEN_AGY_HOME").unwrap_or_else(|| "/data/agy-img-home".to_string()),
+        );
+        let imagegen_backend = env("IMAGEGEN_BACKEND").unwrap_or_else(|| "agy".to_string());
+        let imagegen_web_url = env("IMAGEGEN_WEB_URL")
+            .unwrap_or_else(|| "http://host.docker.internal:18711".to_string());
+        let imagegen_web_token = env("IMAGEGEN_WEB_TOKEN");
+        let persona_dir =
+            PathBuf::from(env("PERSONA_DIR").unwrap_or_else(|| "/data/persona".to_string()));
         // Long-lived per-group Agy project directories. The character card lives in the
         // group's directory as AGENTS.md, which Agy reads by itself each run, so the card
         // is not re-sent as prompt text on every turn.
@@ -434,15 +472,17 @@ impl Config {
             web_dist,
             event_webhook_url,
             event_webhook_secret,
-            aux_base_url,
-            aux_api_key_file,
-            aux_model,
-            aux_enabled,
-            aux_session_header,
             media_origins,
             media_max_bytes,
             media_max_pixels,
             sticker_dir,
+            imagegen_dir,
+            imagegen_backend,
+            imagegen_web_url,
+            imagegen_web_token,
+            imagegen_bin,
+            imagegen_home,
+            persona_dir,
             agy_projects_dir,
             agy_bin,
             agy_model,
@@ -640,33 +680,10 @@ mod tests {
     }
 
     #[test]
-    fn aux_disabled_by_default() {
-        let cfg = build(&base()).expect("配置应当有效");
-        assert!(!cfg.aux_enabled);
-        assert_eq!(cfg.aux_model, DEFAULT_AUX_MODEL);
-        assert_eq!(cfg.aux_base_url, DEFAULT_AUX_BASE_URL);
-        assert_eq!(cfg.aux_session_header, DEFAULT_AUX_SESSION_HEADER);
-    }
-
-    #[test]
     fn switches_default_to_on() {
         let file = FileConfig::default();
         assert!(file.session_rotation_enabled);
         assert!(file.quota_degradation_enabled);
-    }
-
-    #[test]
-    fn accepts_a_custom_aux_model_and_session_header() {
-        // The model is an ordinary setting since the aux rename: any
-        // non-empty name the gateway publishes is accepted (the default
-        // stays hy3), and the sticky-session header name follows the
-        // gateway's protocol via AUX_SESSION_HEADER.
-        let mut vars = base();
-        vars.push(("AUX_MODEL", "some-other-model"));
-        vars.push(("AUX_SESSION_HEADER", "X-Legacy-Session"));
-        let cfg = build(&vars).expect("配置应当有效");
-        assert_eq!(cfg.aux_model, "some-other-model");
-        assert_eq!(cfg.aux_session_header, "X-Legacy-Session");
     }
 
     #[test]

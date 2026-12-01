@@ -1,16 +1,14 @@
-import { apiGet, type Quota, type Settings, type Status } from "../api";
+import { apiGet, type Quota, type Status } from "../api";
 import { ErrorBox, Loading, pct, useFetch } from "../ui";
 
 export default function Dashboard() {
   const status = useFetch(() => apiGet<Status>("/status"));
   const quota = useFetch(() => apiGet<Quota>("/quota"));
-  const settings = useFetch(() => apiGet<Settings>("/settings"));
 
-  if (status.loading || quota.loading || settings.loading) return <Loading />;
+  if (status.loading || quota.loading) return <Loading />;
   if (status.error) return <ErrorBox message={status.error} />;
   const s = status.data!;
   const q = quota.data;
-  const aux = settings.data?.aux;
   const pacing = s.pacing;
   const halted = s.lanes.filter((lane) => lane.halted);
 
@@ -44,6 +42,16 @@ export default function Dashboard() {
           <div>
             <dt>代理调用总数</dt>
             <dd>{s.calls_total}</dd>
+          </div>
+          <div>
+            <dt>出口节点</dt>
+            <dd>
+              {s.health.proxy?.selected_node
+                ? `${s.health.proxy.selected_node}（VPS 固定）`
+                : s.health.proxy_enabled === false
+                  ? "未启用"
+                  : "—"}
+            </dd>
           </div>
         </dl>
         {halted.length > 0 && (
@@ -98,30 +106,18 @@ export default function Dashboard() {
       </section>
 
       <section className="card" aria-labelledby="d-aux">
-        <h2 id="d-aux">辅助模型（aux）</h2>
-        {aux && (
-          <dl>
-            <div>
-              <dt>当前模式</dt>
-              <dd>{aux.mode === "gateway" ? "网关模式" : "agy 模式（独立辅助会话）"}</dd>
-            </div>
-            <div>
-              <dt>网关</dt>
-              <dd>
-                {aux.enabled ? `${aux.base_url} · ${aux.model}` : "未启用"}
-              </dd>
-            </div>
-            <div>
-              <dt>健康</dt>
-              <dd>
-                {s.health.aux?.ready
-                  ? "正常"
-                  : (s.health.aux?.error ?? "不可用")}
-              </dd>
-            </div>
-          </dl>
-        )}
-        <p className="muted">在「设置」页切换模式与网关参数，立即生效。</p>
+        <h2 id="d-aux">记忆辅助会话</h2>
+        <dl>
+          <div>
+            <dt>健康</dt>
+            <dd>
+              {s.health.aux?.ready
+                ? "正常"
+                : (s.health.aux?.error ?? "不可用")}
+            </dd>
+          </div>
+        </dl>
+        <p className="muted">记忆整理、压缩与交接走一个独立的 agy 会话，不参与群聊回复。</p>
       </section>
 
       <section className="card" aria-labelledby="d-outbox">

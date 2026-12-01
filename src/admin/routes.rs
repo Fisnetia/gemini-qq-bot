@@ -25,9 +25,8 @@ use serde_json::{Value, json};
 use crate::agent::contract::{MAX_MEMORY_CONTENT_CHARS, MEMORY_KINDS};
 use crate::config::validate_decimal_id;
 use crate::health::HealthRegistry;
-use crate::integrations::aux_gateway::AuxGatewayClient;
 use crate::integrations::quota::QuotaService;
-use crate::memory::compaction::{CompactionDecision, CompactionScheduler, SummaryModel};
+use crate::memory::compaction::{CompactionDecision, CompactionScheduler};
 use crate::state::mood::{MoodState, TopicState};
 use crate::store::{ActorKind, SqliteStore};
 
@@ -127,6 +126,7 @@ fn shared_routes() -> Router<Arc<AdminState>> {
         .route("/outbox/{id}/retry", post(retry_outbox))
         .route("/pending", get(pending_overview))
         .route("/audit", get(audit_log))
+        .merge(imagegen::routes())
 }
 
 /// The public mount: everything shared, plus the settings routes, which
@@ -456,10 +456,14 @@ pub fn route_paths() -> Vec<&'static str> {
         "/internal/v1/outbox/{id}/retry",
         "/internal/v1/pending",
         "/internal/v1/audit",
+        "/internal/v1/imagegen/settings",
+        "/internal/v1/groups/{group_id}/imagegen/usage",
+        "/internal/v1/groups/{group_id}/imagegen/reset",
     ]
 }
 
 mod groups;
+mod imagegen;
 mod memories;
 mod ops;
 mod settings;

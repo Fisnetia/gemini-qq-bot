@@ -93,14 +93,6 @@ pub struct Intake {
     bot_id: String,
     owner_qq_id: String,
     limits: IntakeLimits,
-    /// Last gate judgement per group: `(widest_id, score, judged_at)`.
-    ///
-    /// Cached so a burst that produced no new message is not re-scored every tick: the
-    /// score is a statement about the text, and the text has not changed. Time alone is
-    /// then handled by arithmetic in [`Self::burst_may_hand_over`], never by the model.
-    pace: std::sync::Mutex<
-        std::collections::HashMap<String, (i64, crate::app::preflight::BurstScore, i64)>,
-    >,
     /// Last cadence action written to the audit log, per group.
     ///
     /// The tick runs twice a second, so writing every judgement would bury the table in
@@ -125,9 +117,6 @@ pub struct Intake {
     /// it — the verdict is a statement about the text, and the text has
     /// not changed. In memory on purpose: losing it on restart costs one
     /// duplicate judge call.
-    relevance_cache: std::sync::Mutex<
-        std::collections::HashMap<String, (i64, crate::app::relevance::Relevance)>,
-    >,
     /// Last time each group claimed an ambient-only batch (the quiet
     /// tier's cooldown clock). In memory on purpose, like the other marks.
     ambient_claims: std::sync::Mutex<std::collections::HashMap<String, i64>>,
@@ -146,10 +135,6 @@ pub struct Intake {
     /// draining tick has already returned. In memory on purpose: losing it
     /// on restart costs one missing background block, nothing more.
     flood_backgrounds: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
-    /// The Aux (hy3) client for the stage-4 summary bypass. `None`
-    /// in tests and when the gateway is unconfigured, in which case a drain
-    /// stages the script-truncated rendering directly.
-    aux: Option<std::sync::Arc<dyn crate::integrations::aux_llm::AuxLlm>>,
     /// Per-turn memory digest, computed *inside* the pacing gate's wait.
     ///
     /// `None` when the Aux gateway is not configured: without a model there is no
@@ -162,6 +147,11 @@ pub struct Intake {
     /// `None` in tests that do not arm marks: released batches then simply
     /// merge into later ones, as before the replay existed.
     resident: Option<Arc<crate::app::resident::ResidentManager>>,
+    /// The executor's per-group annex cache, after the same lifecycle rule:
+    /// the previous batch of a conversation that no longer exists is not a
+    /// context worth keeping. `None` in tests that never build an executor.
+    previous_batch:
+        Option<Arc<tokio::sync::Mutex<HashMap<String, crate::app::turn::history::PreviousBatch>>>>,
     /// The conversation-shape layer: one person and the bot trading messages.
     ///
     /// Not optional on purpose. A group with nothing to damp is at `L0`, which makes
@@ -214,22 +204,20 @@ impl Intake {
             bot_id,
             owner_qq_id,
             limits,
-            pace: std::sync::Mutex::new(std::collections::HashMap::new()),
             last_cadence: std::sync::Mutex::new(std::collections::HashMap::new()),
             budget_marks: std::sync::Mutex::new(std::collections::HashMap::new()),
             damper_wait_marks: std::sync::Mutex::new(std::collections::HashMap::new()),
             flood_marks: std::sync::Mutex::new(std::collections::HashSet::new()),
             call_names: Vec::new(),
-            relevance_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
             ambient_claims: std::sync::Mutex::new(std::collections::HashMap::new()),
             relevance_marks: std::sync::Mutex::new(std::collections::HashMap::new()),
             flood_backgrounds: std::sync::Arc::new(std::sync::Mutex::new(
                 std::collections::HashMap::new(),
             )),
-            aux: None,
             digest: None,
             pacing: None,
             resident: None,
+            previous_batch: None,
             damper: crate::app::damper::Damper::new(),
             running_turns: None,
             connection: None,
@@ -258,15 +246,6 @@ impl Intake {
         self
     }
 
-    /// Attach the Aux (hy3) client for the flood-summary bypass
-    /// (stage 4). Built outside so tests can leave it off: without it a
-    /// drain still stages a background — the script-truncated rendering —
-    /// it just never becomes a summary.
-    pub fn with_aux(mut self, client: Arc<dyn crate::integrations::aux_llm::AuxLlm>) -> Self {
-        self.aux = Some(client);
-        self
-    }
-
     /// The pacing engine, when one is configured.
     pub fn pacing(&self) -> Option<&Arc<crate::app::pacing::PacingEngine>> {
         self.pacing.as_ref()
@@ -276,6 +255,28 @@ impl Intake {
     pub fn with_digest(mut self, digest: Arc<crate::memory::DigestEngine>) -> Self {
         self.digest = Some(digest);
         self
+    }
+
+    /// Number of per-group rows the intake holds in memory.
+    ///
+    /// Only for tests: these caches are the intake's whole memory of a group,
+    /// so one number is enough to prove a departed group leaves none.
+    #[cfg(test)]
+    pub fn transient_group_rows(&self) -> usize {
+        fn len<K, V, S>(map: &std::sync::Mutex<std::collections::HashMap<K, V, S>>) -> usize {
+            map.lock().map(|map| map.len()).unwrap_or(0)
+        }
+        len(&self.last_cadence)
+            + len(&self.budget_marks)
+            + len(&self.damper_wait_marks)
+            + len(&self.ambient_claims)
+            + len(&self.relevance_marks)
+            + self.flood_marks.lock().map(|set| set.len()).unwrap_or(0)
+            + self
+                .flood_backgrounds
+                .lock()
+                .map(|map| map.len())
+                .unwrap_or(0)
     }
 
     /// Attach the in-flight turn registry. Flush skips a group that already has
@@ -290,6 +291,63 @@ impl Intake {
     pub fn with_resident(mut self, resident: Arc<crate::app::resident::ResidentManager>) -> Self {
         self.resident = Some(resident);
         self
+    }
+
+    /// Attach the executor's annex cache so a departed group's previous batch
+    /// does not outlive it.
+    pub fn with_previous_batch(
+        mut self,
+        previous_batch: Arc<
+            tokio::sync::Mutex<HashMap<String, crate::app::turn::history::PreviousBatch>>,
+        >,
+    ) -> Self {
+        self.previous_batch = Some(previous_batch);
+        self
+    }
+
+    /// Forget everything held in memory about `group_id`.
+    ///
+    /// Called when the bot leaves a group. None of these tables is
+    /// authoritative — every one of them is a cache that would be rebuilt (or
+    /// just missed) after a restart — but a group that no longer exists can
+    /// never rebuild them, so without this they are the one per-group state
+    /// that grows with history instead of with the live group list.
+    ///
+    /// Ordinary session rotation deliberately does NOT call this: the respawn
+    /// ladder has to survive a rotation, or the backoff that exists to stop a
+    /// respawn storm would reset on every rotation.
+    pub(crate) async fn forget_group(&self, group_id: &str) {
+        if let Ok(mut seen) = self.last_cadence.lock() {
+            seen.remove(group_id);
+        }
+        if let Ok(mut marks) = self.budget_marks.lock() {
+            marks.remove(group_id);
+        }
+        if let Ok(mut marks) = self.damper_wait_marks.lock() {
+            marks.retain(|(group, _), _| group != group_id);
+        }
+        if let Ok(mut claims) = self.ambient_claims.lock() {
+            claims.remove(group_id);
+        }
+        if let Ok(mut marks) = self.relevance_marks.lock() {
+            marks.remove(group_id);
+        }
+        if let Ok(mut marks) = self.flood_marks.lock() {
+            marks.remove(group_id);
+        }
+        if let Ok(mut backgrounds) = self.flood_backgrounds.lock() {
+            backgrounds.remove(group_id);
+        }
+        if let Some(turns) = &self.running_turns {
+            turns.deregister(group_id);
+        }
+        self.damper.forget(group_id);
+        if let Some(resident) = &self.resident {
+            resident.forget_group(group_id).await;
+        }
+        if let Some(previous_batch) = &self.previous_batch {
+            previous_batch.lock().await.remove(group_id);
+        }
     }
 
     /// Consume a no-submission replay mark for this group, if one is armed
@@ -375,6 +433,7 @@ impl Intake {
             flooded: false,
             flood_background: None,
             retry: true,
+            spontaneous: None,
         };
         let rows = rows
             .into_iter()
@@ -585,6 +644,12 @@ impl Intake {
                             now,
                         )
                         .await;
+                    // The group is gone: close its PTY session and drop every
+                    // cache keyed by an id no live conversation will use again.
+                    if let Some(resident) = &self.resident {
+                        resident.close(&group_id).await;
+                    }
+                    self.forget_group(&group_id).await;
                 }
             }
             _ => {}
@@ -855,28 +920,13 @@ impl Intake {
                 .await;
             return false;
         }
-        let relevance = match self
-            .relevance_cache
-            .lock()
-            .ok()
-            .and_then(|cache| cache.get(group_id).copied())
-        {
-            Some((w, verdict)) if w == widest => verdict,
-            _ => {
-                let verdict = self.judge_relevance(group_id, rows).await;
-                if let Ok(mut cache) = self.relevance_cache.lock() {
-                    cache.insert(group_id.clone(), (widest, verdict));
-                }
-                self.audit_relevance(
-                    group_id,
-                    widest,
-                    &format!("judged.{}", verdict.as_str()),
-                    now,
-                )
-                .await;
-                verdict
-            }
-        };
+        // No relevance judge any more (2026-11-24, owner's decision: the
+        // gateway judge is gone and she judges relevance herself inside
+        // the turn). The gate keeps only its structural rules: the pace
+        // tier above and the ambient quiet cooldown below. `Unavailable`
+        // is exactly the verdict the dead judge already produced for
+        // ~92% of windows, so this preserves production behaviour.
+        let relevance = crate::app::relevance::Relevance::Unavailable;
         let cooldown_ready = match self.ambient_claims.lock() {
             Ok(claims) => claims
                 .get(group_id)
@@ -889,74 +939,12 @@ impl Intake {
                 claims.insert(group_id.clone(), now);
             }
         } else {
-            let reason = if relevance == crate::app::relevance::Relevance::Unrelated {
-                "deferred.unrelated"
-            } else {
-                "deferred.quiet_cooldown"
-            };
+            let reason = "deferred.quiet_cooldown";
             self.audit_relevance(group_id, widest, reason, now).await;
         }
         claim
     }
 
-    /// Ask the relevance judge about one ambient window. Without a
-    /// Aux client (tests, gateway unconfigured) the answer is
-    /// Unavailable, which the gate treats as claimable.
-    async fn judge_relevance(
-        &self,
-        group_id: &str,
-        rows: &[crate::store::PendingEventRow],
-    ) -> crate::app::relevance::Relevance {
-        let Some(client) = self.aux.as_ref() else {
-            return crate::app::relevance::Relevance::Unavailable;
-        };
-        let messages: Vec<crate::onebot::normalize::IncomingMessage> = rows
-            .iter()
-            .filter_map(|r| serde_json::from_str(&r.normalized_payload).ok())
-            .collect();
-        if messages.is_empty() {
-            return crate::app::relevance::Relevance::Unavailable;
-        }
-        let pending_ids: std::collections::HashSet<String> =
-            messages.iter().map(|m| m.message_id.clone()).collect();
-        let members = self
-            .store
-            .list_members(&self.bot_id, group_id)
-            .await
-            .unwrap_or_default();
-        let recent_rows = self
-            .store
-            .recent_unarchived_messages(
-                &self.bot_id,
-                group_id,
-                crate::app::preflight::PREFLIGHT_CONTEXT_MESSAGES,
-            )
-            .await
-            .unwrap_or_default();
-        let recent: Vec<(String, String)> = recent_rows
-            .into_iter()
-            .filter(|m| !pending_ids.contains(&m.message_id))
-            .map(|m| {
-                let who = if m.speaker_role == "bot" {
-                    "me".to_string()
-                } else {
-                    members
-                        .iter()
-                        .find(|mem| mem.user_id == m.sender_id)
-                        .map(|mem| mem.speaker_ref.clone())
-                        .unwrap_or_else(|| "群".to_string())
-                };
-                (who, m.text)
-            })
-            .collect();
-        crate::app::relevance::RelevanceJudge::new(std::sync::Arc::clone(client))
-            .judge(&self.bot_id, group_id, &messages, &recent)
-            .await
-    }
-
-    /// Write a relevance audit row at most once per (group, widest,
-    /// line): a held window is re-evaluated every tick and must not
-    /// flood the table (the same reasoning as the damper wait marks).
     async fn audit_relevance(&self, group_id: &str, widest: i64, line: &str, now: i64) {
         let key = format!("{widest}.{line}");
         if let Ok(mut marks) = self.relevance_marks.lock() {
@@ -977,11 +965,7 @@ impl Intake {
             .await;
     }
 
-    pub async fn flush_tick(
-        &self,
-        now: i64,
-        gate: Option<&crate::app::preflight::Preflight>,
-    ) -> Vec<BatchJob> {
+    pub async fn flush_tick(&self, now: i64) -> Vec<BatchJob> {
         let groups = match self.store.list_groups(&self.bot_id).await {
             Ok(g) => g,
             Err(_) => return Vec::new(),
@@ -1179,66 +1163,37 @@ impl Intake {
                     matches!(trigger, FlushTrigger::Full | FlushTrigger::MaxAge),
                 )
             } else {
-                match gate {
-                    // Without a gate there is nothing to pace on, so the fixed windows still
-                    // apply: quiet, hard age, privileged, or a full batch.
-                    None => {
-                        let trigger = should_flush(
-                            &entries,
-                            first_at,
-                            last_activity,
-                            now,
-                            self.limits.quiet_seconds,
-                            self.limits.max_age_seconds,
-                            self.limits.batch,
-                        );
-                        // Full and aged-out are this path's ceilings: the same promise that
-                        // nothing can be starved forever, expressed without a model.
-                        (
-                            trigger.is_flush(),
-                            matches!(trigger, FlushTrigger::Full | FlushTrigger::MaxAge),
-                        )
-                    }
-                    Some(gate) => {
-                        // A burst younger than the floor is never released, whatever the score
-                        // says: two messages typed back to back must land in one batch, and a
-                        // score of 0 on the first one cannot know that the second is coming.
-                        // See `MIN_BURST_SECONDS` for the replay numbers behind the value.
-                        if now - first_at < crate::app::preflight::MIN_BURST_SECONDS {
-                            self.record_cadence(&group.group_id, "warmup", now).await;
-                            (false, false)
-                        } else {
-                            // Hard ceilings run first and never consult the model. They exist
-                            // only so a gate that is down, slow or confused cannot starve the
-                            // agent forever; on a healthy day the model answers long before.
-                            //
-                            // Every batch dimension is checked, not just the message count:
-                            // four pictures and a few words are already over budget long
-                            // before the fifty-message limit, and missing that would let the
-                            // gate hand over a batch that `split_batches` then has to cut.
-                            let total_chars: usize = entries.iter().map(|e| e.chars).sum();
-                            let total_images: usize = entries.iter().map(|e| e.images).sum();
-                            let at_ceiling = now - first_at >= self.limits.max_age_seconds
-                                || entries.len() >= self.limits.batch.max_messages
-                                || total_chars >= self.limits.batch.max_chars
-                                || total_images >= self.limits.batch.max_images;
-                            if at_ceiling {
-                                self.record_cadence(&group.group_id, "ceiling", now).await;
-                                (true, true)
-                            } else {
-                                let (ready, reason) = self
-                                    .burst_may_hand_over(gate, &group.group_id, &rows, widest, now)
-                                    .await;
-                                let verb = if ready { "hand_over" } else { "wait" };
-                                self.record_cadence(
-                                    &group.group_id,
-                                    &format!("{verb}.{reason}"),
-                                    now,
-                                )
-                                .await;
-                                (ready, false)
-                            }
-                        }
+                // A burst younger than the floor is never released: two messages
+                // typed back to back must land in one batch, and releasing the
+                // first one immediately would split them across two turns.
+                // See `MIN_BURST_SECONDS` for the replay numbers behind the value.
+                if now - first_at < crate::app::preflight::MIN_BURST_SECONDS {
+                    self.record_cadence(&group.group_id, "warmup", now).await;
+                    (false, false)
+                } else {
+                    // Hard ceilings run first. They exist so nothing can starve
+                    // the agent forever, however the burst behaves.
+                    //
+                    // Every batch dimension is checked, not just the message count:
+                    // four pictures and a few words are already over budget long
+                    // before the fifty-message limit, and missing that would let the
+                    // gate hand over a batch that `split_batches` then has to cut.
+                    let total_chars: usize = entries.iter().map(|e| e.chars).sum();
+                    let total_images: usize = entries.iter().map(|e| e.images).sum();
+                    let at_ceiling = now - first_at >= self.limits.max_age_seconds
+                        || entries.len() >= self.limits.batch.max_messages
+                        || total_chars >= self.limits.batch.max_chars
+                        || total_images >= self.limits.batch.max_images;
+                    if at_ceiling {
+                        self.record_cadence(&group.group_id, "ceiling", now).await;
+                        (true, true)
+                    } else {
+                        let (ready, reason) =
+                            self.burst_may_hand_over(&group.group_id, &rows).await;
+                        let verb = if ready { "hand_over" } else { "wait" };
+                        self.record_cadence(&group.group_id, &format!("{verb}.{reason}"), now)
+                            .await;
+                        (ready, false)
                     }
                 }
             };
@@ -1278,10 +1233,6 @@ impl Intake {
                 .await
             {
                 continue;
-            }
-            // Once handed over, this group starts a fresh judgement next time.
-            if let Ok(mut pace) = self.pace.lock() {
-                pace.remove(&group.group_id);
             }
 
             // addressed_only: the claimed context is a fixed range —
@@ -1375,6 +1326,7 @@ impl Intake {
                     flooded,
                     flood_background: flood_background.take(),
                     retry: false,
+                    spontaneous: None,
                 });
             }
         }
@@ -1437,10 +1389,6 @@ pub const BUDGET_PRIORITY_RESERVE: i64 = 15;
 /// pool it is consumed without a reply, because a reply to it would land
 /// minutes after the group moved on (the stale-batch failure mode).
 pub const STALE_ROW_SECONDS: i64 = 600;
-
-/// Hard cap on one stage-4 hy3 summary call: past this the background
-/// falls open to the script-truncated rendering.
-pub const FLOOD_SUMMARY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Pinned system prompt for the flood-summary bypass. Byte-identical on
 /// every call so the gateway prefix cache stays warm (the same discipline
@@ -1552,10 +1500,10 @@ mod commands;
 mod flood;
 mod gates;
 
+#[cfg(test)]
 use self::flood::{
     FLOOD_BACKGROUND_MAX_CHARS, FLOOD_LINE_CHARS, FLOOD_LIVE_MAX, FLOOD_OVERFLOW_MAX_CHARS,
-    FLOOD_POOL_THRESHOLD, FLOOD_SUMMARY_SYSTEM, flood_summary_prompt, render_overflow_text,
-    resolve_flood_background, truncate_background,
+    FLOOD_POOL_THRESHOLD, render_overflow_text, truncate_background,
 };
 
 #[cfg(test)]

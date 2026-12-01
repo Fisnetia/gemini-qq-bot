@@ -74,6 +74,109 @@ async fn health_probe() -> ExitCode {
     }
 }
 
+/// One-shot migration of pre-v1 memory rows (`--migrate-memories-v1`).
+///
+/// Usage: `gemini-qq-bot --migrate-memories-v1 --db <path> [--out <report.json>] [--apply]`
+///
+/// Dry-run unless `--apply` is given. The production database path is refused
+/// in code (see `memory::migrate_v1::PRODUCTION_DB_PATHS`): the intended target
+/// is always a copy, and `--apply` first writes a timestamped backup beside it.
+/// The summary model is the dedicated Agy session, configured from the
+/// same environment as the bot (`AGY_BIN`, `AGY_HOME`, `AGY_MODEL`).
+async fn migrate_memories_v1() -> ExitCode {
+    let args: Vec<String> = std::env::args().collect();
+    let arg_value = |name: &str| {
+        args.iter()
+            .position(|a| a == name)
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+    };
+    let Some(db_path) = arg_value("--db") else {
+        eprintln!("--migrate-memories-v1 需要 --db <数据库路径>");
+        return ExitCode::from(2);
+    };
+    let db_path = std::path::PathBuf::from(db_path);
+    if gemini_qq_bot::memory::migrate_v1::is_production_path(&db_path) {
+        eprintln!("拒绝在生产库路径上运行迁移工具: {}", db_path.display());
+        return ExitCode::from(2);
+    }
+    let apply = args.iter().any(|a| a == "--apply");
+    let out_path = arg_value("--out")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("memories-v1-report.json"));
+
+    let pool = match gemini_qq_bot::store::migrations::open_and_migrate(&db_path).await {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("打开数据库失败: {e}");
+            return ExitCode::from(3);
+        }
+    };
+    let store = SqliteStore::new(pool);
+
+    let model = gemini_qq_bot::integrations::agy_aux::AgyAuxClient::new(
+        gemini_qq_bot::integrations::agy_aux::AgyAuxConfig {
+            bin: std::env::var("AGY_BIN")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|_| {
+                    std::path::PathBuf::from(gemini_qq_bot::config::DEFAULT_AGY_BIN)
+                }),
+            home: std::env::var("AGY_HOME")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|_| std::path::PathBuf::from("/data/agy-home")),
+            workspace: db_path
+                .parent()
+                .map(|dir| dir.join("__migrate_aux__"))
+                .unwrap_or_else(|| std::path::PathBuf::from("__migrate_aux__")),
+            model: std::env::var("AGY_MODEL")
+                .unwrap_or_else(|_| gemini_qq_bot::config::DEFAULT_AGY_MODEL.to_string()),
+            turn_limit: 35,
+        },
+    );
+
+    let now = gemini_qq_bot::now_unix();
+    let mut backup_path = None;
+    if apply {
+        let backup = gemini_qq_bot::memory::migrate_v1::backup_path_for(&db_path, now);
+        match std::fs::copy(&db_path, &backup) {
+            Ok(_) => backup_path = Some(backup.display().to_string()),
+            Err(e) => {
+                eprintln!("写备份失败，拒绝 apply: {e}");
+                return ExitCode::from(3);
+            }
+        }
+    }
+    let mut report =
+        gemini_qq_bot::memory::migrate_v1::run_migration(&store, &model, apply, now).await;
+    report.backup_path = backup_path;
+    match serde_json::to_string_pretty(&report) {
+        Ok(json) => {
+            if let Err(e) = std::fs::write(&out_path, &json) {
+                eprintln!("写报告失败: {e}");
+                return ExitCode::from(3);
+            }
+            println!(
+                "迁移{}完成: 候选 {}、已转 {}、失败 {}、预计首轮淘汰 {}；报告 {}",
+                if apply {
+                    "（已回写）"
+                } else {
+                    "（dry-run）"
+                },
+                report.candidates,
+                report.converted,
+                report.failed.len(),
+                report.would_expire,
+                out_path.display()
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("序列化报告失败: {e}");
+            ExitCode::from(3)
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     if std::env::args().any(|a| a == "--health-probe") {
@@ -81,6 +184,9 @@ async fn main() -> ExitCode {
     }
     if std::env::args().any(|a| a == "--mcp-memory") {
         return serve_memory_mcp().await;
+    }
+    if std::env::args().any(|a| a == "--migrate-memories-v1") {
+        return migrate_memories_v1().await;
     }
 
     tracing_subscriber::fmt()
@@ -102,7 +208,6 @@ async fn main() -> ExitCode {
     tracing::info!(
         bot_id = %config.bot_id,
         proxy_enabled = config.mihomo_enabled,
-        aux_enabled = config.aux_enabled,
         image_transport_verified = gemini_qq_bot::config::image_transport_verified(),
         "启动 gemini-qq-bot"
     );
