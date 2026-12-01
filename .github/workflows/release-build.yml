@@ -1,0 +1,50 @@
+name: Release build
+
+# Builds the server binary and the web console so the small production host
+# only has to copy and run them. The binary is built inside Debian 12
+# (bookworm) so it links against the same glibc (2.36) the server runs.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  binary:
+    runs-on: ubuntu-latest
+    container: rust:1-bookworm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binary
+        run: cargo build --release --locked
+      - name: Record build info
+        run: |
+          ldd --version | head -1 > target/release/BUILD_INFO
+          rustc --version >> target/release/BUILD_INFO
+          echo "commit ${GITHUB_SHA}" >> target/release/BUILD_INFO
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gemini-qq-bot-linux-x86_64
+          path: |
+            target/release/gemini-qq-bot
+            target/release/BUILD_INFO
+          retention-days: 14
+
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Build web console
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+          retention-days: 14
