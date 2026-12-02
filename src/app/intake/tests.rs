@@ -317,6 +317,44 @@ async fn a_disabled_group_accumulates_nothing_and_is_dropped_on_tick() {
     );
 }
 
+// current_thread on purpose: the provider guard is per thread under test.
+#[tokio::test(flavor = "current_thread")]
+async fn a_provider_halt_drops_the_pool_instead_of_queueing_it() {
+    use crate::agent::provider_guard;
+    let (intake, store, dir) = intake().await;
+    store.ensure_group(BOT, "500", 0).await.expect("建群");
+    intake.handle(&group_event("500", "7", "1", "hi")).await;
+    let arrived = store.pending_for_group(BOT, "500").await.expect("读")[0].received_at;
+    let flush_at = arrived + crate::app::preflight::MIN_BURST_SECONDS;
+
+    provider_guard::init(&dir.path().join("provider-halt.json"));
+    provider_guard::trip(
+        provider_guard::classify(
+            "RESOURCE_EXHAUSTED (code 429): Individual quota reached",
+            flush_at,
+        )
+        .expect("quota trips"),
+    );
+    assert!(intake.flush_tick(flush_at).await.is_empty());
+    assert_eq!(
+        store.pending_count(BOT, "500").await.expect("读"),
+        0,
+        "a halted account answers nothing, so nothing is kept for later"
+    );
+
+    provider_guard::clear();
+    intake.handle(&group_event("500", "7", "2", "back")).await;
+    let arrived = store.pending_for_group(BOT, "500").await.expect("读")[0].received_at;
+    let jobs = intake
+        .flush_tick(arrived + crate::app::preflight::MIN_BURST_SECONDS)
+        .await;
+    assert_eq!(
+        jobs.len(),
+        1,
+        "after the halt lifts, new messages flow again"
+    );
+}
+
 #[tokio::test]
 async fn burst_floor_then_flush() {
     let (intake, store, _dir) = intake().await;

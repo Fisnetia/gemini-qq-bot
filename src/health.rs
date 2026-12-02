@@ -173,6 +173,9 @@ impl HealthSnapshot {
         if !self.owner.configured {
             blockers.push("OWNER_QQ_ID 未配置".to_string());
         }
+        if let Some(halt) = crate::agent::provider_guard::halted(crate::now_unix()) {
+            blockers.push(halt.describe());
+        }
         self.production_ready = blockers.is_empty();
         self.blockers = blockers;
     }

@@ -970,6 +970,15 @@ impl Intake {
             Ok(g) => g,
             Err(_) => return Vec::new(),
         };
+        // The account refused Agy (quota, rate limit, access): nothing can be
+        // answered, so hold nothing — the same rule as an inactive group. A
+        // backlog kept through a days-long halt would be stale on resume.
+        if !crate::agent::provider_guard::allowed(now) {
+            for group in &groups {
+                let _ = self.store.drop_pending(&self.bot_id, &group.group_id).await;
+            }
+            return Vec::new();
+        }
         let mut jobs = Vec::new();
         // The quota tier is global (one account for every group), so it is observed once per
         // tick and then handed to each group as a cap. The group list is the one this tick

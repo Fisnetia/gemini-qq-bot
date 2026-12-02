@@ -4,6 +4,17 @@
 
 use super::*;
 
+/// Refuse any prompt while the provider halt is active.
+pub(super) fn provider_gate() -> Result<(), ResidentError> {
+    match crate::agent::provider_guard::halted(crate::now_unix()) {
+        Some(halt) => Err(ResidentError::Blocked(format!(
+            "provider_halted:{}",
+            halt.kind.as_str()
+        ))),
+        None => Ok(()),
+    }
+}
+
 impl ResidentSession {
     /// Deliver one prompt and confirm it landed as a `user` step.
     ///
@@ -95,6 +106,7 @@ impl ResidentSession {
         if normalized(text).is_empty() {
             return Err(ResidentError::DeliverUnconfirmed("空投递".to_string()));
         }
+        provider_gate()?;
         {
             let inner = self.inner.lock().await;
             if !inner.state.is_ready() {
@@ -126,6 +138,7 @@ impl ResidentSession {
         if normalized(text).is_empty() {
             return Err(ResidentError::DeliverUnconfirmed("空投递".to_string()));
         }
+        provider_gate()?;
         {
             let inner = self.inner.lock().await;
             if !inner.state.is_ready() {

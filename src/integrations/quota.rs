@@ -210,6 +210,10 @@ impl QuotaService {
     }
 
     fn kick(&self) {
+        // The scrape boots an Agy TUI against the account; not while halted.
+        if !crate::agent::provider_guard::allowed(crate::now_unix()) {
+            return;
+        }
         let stale = {
             let st = self.inner.state.lock().unwrap();
             refresh_due(st.last_attempt.map(|t| t.elapsed()), st.last_failed)

@@ -279,6 +279,7 @@ impl ResidentDriver {
                     continue;
                 }
                 if event.is_kind("error") {
+                    crate::agent::provider_guard::observe([event.text.as_str()], crate::now_unix());
                     self.drop_session().await;
                     return Err(ErrorClass::AuxFailed);
                 }

@@ -215,6 +215,11 @@ impl ImagegenExecutor {
 
     /// Run one queued job if there is one. Returns whether work was done.
     pub async fn tick(&self) -> bool {
+        // Both backends draw on the same Google account; queued jobs wait
+        // out a provider halt instead of adding requests to it.
+        if !crate::agent::provider_guard::allowed(crate::now_unix()) {
+            return false;
+        }
         // Between jobs, a `running` row is an orphan (see
         // `reclaim_running_image_jobs`): hand it back to the queue
         // before claiming, so a job stranded by a shutdown is drawn

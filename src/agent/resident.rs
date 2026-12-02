@@ -382,6 +382,9 @@ impl ResidentSession {
         group_id: &str,
         reader: Arc<dyn StepReader>,
     ) -> Result<Self, ResidentError> {
+        // A halted provider gets no new sessions: booting one already signs
+        // in and pings the backend.
+        deliver::provider_gate()?;
         let gate = bootstrap_gate(&config.home);
         let _bootstrap = gate.lock().await;
         let audit = Arc::new(Mutex::new(Vec::new()));
@@ -750,6 +753,28 @@ impl ResidentSession {
         >,
     ) -> Result<(ParseResult, Verdict), ResidentError> {
         let parsed = self.poll().await?;
+        // An account-side refusal inside this turn (quota, rate limit, access)
+        // halts every session, not just this one: the next prompt would fail
+        // the same way and only add to the request count.
+        let turn_errors = parsed
+            .events
+            .iter()
+            .filter(|e| e.idx > spec.start_idx && e.is_kind("error"))
+            .map(|e| e.text.as_str());
+        if let Some(halt) = crate::agent::provider_guard::observe(turn_errors, crate::now_unix()) {
+            push_audit(
+                &self.audit,
+                format!(
+                    "resident.provider_halt.g{}.{}",
+                    self.group_id,
+                    halt.kind.as_str()
+                ),
+            );
+            return Err(ResidentError::Blocked(format!(
+                "provider_halted:{}",
+                halt.kind.as_str()
+            )));
+        }
         let verdict = barrier::evaluate(&parsed.events, spec, now, quiet_s, validator)
             .map_err(ResidentError::Steps)?;
         Ok((parsed, verdict))

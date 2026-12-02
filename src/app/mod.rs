@@ -53,6 +53,9 @@ pub use turn::{TurnExecutor, TurnResult};
 
 /// How often the flush tick runs.
 pub const TICK_INTERVAL: Duration = Duration::from_millis(500);
+/// Provider halt state, kept next to the database (see `agent::provider_guard`).
+/// Delete it and restart to lift an account halt by hand.
+pub const PROVIDER_HALT_FILE: &str = "provider-halt.json";
 /// How often health is refreshed.
 pub const HEALTH_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -101,6 +104,8 @@ impl App {
         // Store + migrations first: everything else needs it.
         let pool = crate::store::migrations::open_and_migrate(&config.db_path).await?;
         let store = Arc::new(SqliteStore::new(pool));
+        // A provider halt from the previous run stays in force across restarts.
+        crate::agent::provider_guard::init(&config.db_path.with_file_name(PROVIDER_HALT_FILE));
 
         // Crash recovery: an interrupted call is `unknown`, never replayed.
         let now = crate::now_unix();
@@ -609,6 +614,7 @@ impl App {
                         // backoff must not spend one on a session it will not keep.
                         if group.enabled
                             && !group.paused
+                            && crate::agent::provider_guard::allowed(sweep_now)
                             && flush_self
                                 .executor
                                 .resident_eligible(&group, sweep_now)

@@ -10,6 +10,7 @@ pub mod agy;
 pub mod barrier;
 pub mod contract;
 pub mod prompt;
+pub mod provider_guard;
 pub mod resident;
 pub mod salvage;
 pub mod segments;
