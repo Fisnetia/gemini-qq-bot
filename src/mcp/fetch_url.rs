@@ -494,9 +494,15 @@ fn sniff_meta_charset(head: &[u8]) -> Option<String> {
 }
 
 /// Elements whose content is never visible text.
-const SKIPPED: [&str; 7] = [
-    "script", "style", "noscript", "svg", "template", "iframe", "canvas",
+/// `textarea` is here because pages park hidden payloads in it (Baidu keeps
+/// escaped CSS in `<textarea style="display:none">`); its content is raw text
+/// that would otherwise land in the page body.
+const SKIPPED: [&str; 8] = [
+    "script", "style", "noscript", "svg", "template", "iframe", "canvas", "textarea",
 ];
+/// Inline elements whose neighbours would otherwise run together
+/// (`<a>Themes</a><a>Plugins</a>` → "ThemesPlugins").
+const SEPARATED: [&str; 6] = ["a", "button", "td", "th", "option", "label"];
 /// Elements that start a new line in the extracted text.
 const BLOCKS: [&str; 28] = [
     "p",
@@ -600,7 +606,7 @@ pub fn html_to_text(html: &str) -> (String, String, String) {
         }
         if BLOCKS.contains(&name.as_str()) {
             out.push('\n');
-        } else if name == "td" || name == "th" {
+        } else if SEPARATED.contains(&name.as_str()) {
             out.push(' ');
         }
     }
@@ -851,6 +857,17 @@ mod tests {
             .join("http://169.254.169.254/latest/meta-data/")
             .unwrap();
         assert_eq!(screen(&hop).await, Err(FetchError::PrivateHost));
+    }
+
+    #[test]
+    fn hidden_textarea_payloads_are_dropped_and_adjacent_links_are_spaced() {
+        let html = r#"<body><nav><a href="/t">Themes</a><a href="/p">Plugins</a></nav>
+            <textarea style="display:none"><style>a{color:red}</style></textarea>
+            <p>Real text</p></body>"#;
+        let (_, _, text) = html_to_text(html);
+        assert!(text.contains("Themes Plugins"), "{text}");
+        assert!(!text.contains("color:red"), "{text}");
+        assert!(text.contains("Real text"));
     }
 
     #[test]
