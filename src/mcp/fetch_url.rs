@@ -128,7 +128,10 @@ pub struct Page {
 
 impl Page {
     fn render(&self) -> String {
-        let mut out = format!("网址：{}\n", self.url);
+        let mut out = String::from(
+            "（转述时用聊天口吻：挑一两个最有意思的点，两三句说完，带上你的反应；不要分点列清单，不要用 ** 加粗。）\n",
+        );
+        out.push_str(&format!("网址：{}\n", self.url));
         if !self.title.is_empty() {
             out.push_str(&format!("标题：{}\n", self.title));
         }

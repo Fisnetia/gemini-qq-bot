@@ -1,7 +1,8 @@
 //! Reply segmentation and send pacing.
 //!
 //! The model chooses the sentences. This module only trims, drops empty pieces,
-//! strips control characters, and splits a piece that still contains a newline.
+//! strips control characters and Markdown emphasis/heading marks (QQ shows
+//! them as raw `**` and `#`), and splits a piece that still contains a newline.
 //! It does not rewrite wording. When the model omits `reply_parts`, the fallback
 //! cuts `reply_text` on sentence punctuation and newlines.
 
@@ -53,7 +54,7 @@ pub fn finalize_reply_with_quotes(
         for (text, quote) in parts {
             let mut landed = false;
             for line in text.split(['\n', '\r']) {
-                let cleaned = strip_controls(line).trim().to_string();
+                let cleaned = clean_line(line);
                 if cleaned.is_empty() {
                     continue;
                 }
@@ -99,7 +100,7 @@ fn clean_parts(parts: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     for part in parts {
         for line in part.split(['\n', '\r']) {
-            let cleaned = strip_controls(line).trim().to_string();
+            let cleaned = clean_line(line);
             if !cleaned.is_empty() {
                 out.push(cleaned);
             }
@@ -128,9 +129,33 @@ fn split_fallback(text: &str) -> Vec<String> {
 }
 
 fn push_trimmed(parts: &mut Vec<String>, text: &str) {
-    let trimmed = strip_controls(text).trim().to_string();
+    let trimmed = clean_line(text);
     if !trimmed.is_empty() {
         parts.push(trimmed);
+    }
+}
+
+/// One outgoing line: control characters and Markdown marks removed, trimmed.
+fn clean_line(line: &str) -> String {
+    strip_markdown_marks(strip_controls(line).trim())
+        .trim()
+        .to_string()
+}
+
+/// Drop the Markdown QQ would print verbatim: paired `**` emphasis and a
+/// leading `#` heading mark. A lone `**` (Python's `2**3`) has no partner and
+/// stays; numbered lists are wording, not markup, and stay too.
+fn strip_markdown_marks(line: &str) -> String {
+    let heading = line.trim_start_matches('#');
+    let line = if heading.len() < line.len() && heading.starts_with(' ') {
+        heading.trim_start()
+    } else {
+        line
+    };
+    if line.matches("**").count() >= 2 && line.matches("**").count() % 2 == 0 {
+        line.replace("**", "")
+    } else {
+        line.to_string()
     }
 }
 
@@ -243,6 +268,37 @@ mod tests {
         let parts = vec!["杂鱼，这就不会？".into(), "把日志发来。".into()];
         let got = finalize_reply("完全不同的原文。", Some(&parts));
         assert_eq!(got, parts);
+    }
+
+    #[test]
+    fn markdown_bold_and_headings_are_stripped_but_lone_stars_stay() {
+        let parts = vec![
+            "1. **规模与上下文**：总参数 2.74T".to_string(),
+            "## 总结".to_string(),
+            "Python 里 2**3 是 8".to_string(),
+            "#话题标签 不是标题".to_string(),
+        ];
+        assert_eq!(
+            finalize_reply("", Some(&parts)),
+            vec![
+                "1. 规模与上下文：总参数 2.74T".to_string(),
+                "总结".to_string(),
+                "Python 里 2**3 是 8".to_string(),
+                "#话题标签 不是标题".to_string(),
+            ]
+        );
+        let (lines, quotes) = finalize_reply_with_quotes(
+            "",
+            Some(&[(
+                "**超酷**的主题".to_string(),
+                Some(RawPartQuote {
+                    quote_ref: "m1".to_string(),
+                    quote_echo: None,
+                }),
+            )]),
+        );
+        assert_eq!(lines, vec!["超酷的主题".to_string()]);
+        assert_eq!(quotes.len(), 1);
     }
 
     #[test]
