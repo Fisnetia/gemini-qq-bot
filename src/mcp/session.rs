@@ -227,6 +227,7 @@ impl Session {
             }
             if !self.submit_only {
                 tools.push(crate::mcp::imagegen::tool_definition());
+                tools.push(crate::mcp::fetch_url::tool_definition());
             }
             tools.push(submit::tool_definition());
             self.audit_wire(
@@ -323,6 +324,7 @@ impl Session {
             crate::mcp::imagegen::TOOL_NAME => {
                 crate::mcp::imagegen::call_generate(store, &scope, &args).await
             }
+            crate::mcp::fetch_url::TOOL_NAME => crate::mcp::fetch_url::call_fetch(&args).await,
             submit::TOOL_NAME => submit::call_submit(store, &scope, &args).await,
             _ => return memory::handle(store, &scope, frame).await,
         };
