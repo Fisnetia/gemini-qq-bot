@@ -600,6 +600,12 @@ impl App {
                 // audit drain. A no-op when no group has a live session.
                 let sweep_now = crate::now_unix();
                 flush_self.executor.resident_sweep(sweep_now).await;
+                // Staged picture copies: hourly, off-loop, age-based.
+                crate::media::prune::maybe_prune(
+                    &flush_self.config.agy_projects_dir,
+                    &flush_self.config.imagegen_dir,
+                    sweep_now,
+                );
                 // Canary: at most one internal turn per group per local day, only
                 // inside the 04:00–05:00 window and only when nothing else is in
                 // flight. Its output never reaches the outbox or the group log.

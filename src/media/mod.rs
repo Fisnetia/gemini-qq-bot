@@ -4,6 +4,7 @@
 
 pub mod collage;
 pub mod download;
+pub mod prune;
 pub mod resize;
 pub mod workspace;
 
