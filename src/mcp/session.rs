@@ -324,7 +324,9 @@ impl Session {
             crate::mcp::imagegen::TOOL_NAME => {
                 crate::mcp::imagegen::call_generate(store, &scope, &args).await
             }
-            crate::mcp::fetch_url::TOOL_NAME => crate::mcp::fetch_url::call_fetch(&args).await,
+            crate::mcp::fetch_url::TOOL_NAME => {
+                crate::mcp::fetch_url::call_fetch(&scope, &args).await
+            }
             submit::TOOL_NAME => submit::call_submit(store, &scope, &args).await,
             _ => return memory::handle(store, &scope, frame).await,
         };
