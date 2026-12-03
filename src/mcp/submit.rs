@@ -88,6 +88,11 @@ pub fn tool_definition() -> Value {
                     "items": {},
                     "description": "表情动作：{op, hash, reason}，op 只能是 send，hash 用候选里给的编号。"
                 },
+                "share_images": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "要发到群里的网页图片：fetch_url 列出的配图文件名（web-xxxxxxxxxxxxxxxx.jpg，写完整路径也行），一轮至多 3 张，作为普通图片跟在文字后面发出。"
+                },
                 "quote_ref": {
                     "type": "string",
                     "description": "本轮主要回复的那条消息的 message_ref。"
@@ -228,6 +233,28 @@ pub fn validate_structure(args: &Value) -> Result<(), String> {
         }
     }
 
+    // Shared web pictures: names `fetch_url` printed, nothing else.
+    let mut shares = 0usize;
+    if let Some(names) = obj.get("share_images").filter(|v| !v.is_null()) {
+        let names = names.as_array().ok_or("share_images 必须是数组")?;
+        for name in names {
+            let name = name.as_str().ok_or("share_images 的元素必须是字符串")?;
+            if crate::agent::contract::share_image_name(name).is_none() {
+                return Err(format!(
+                    "share_images 里的「{}」不是 fetch_url 存下的配图，只能填它列出的 web-xxxxxxxxxxxxxxxx.jpg",
+                    name.chars().take(60).collect::<String>()
+                ));
+            }
+            shares += 1;
+        }
+        if shares > crate::agent::contract::MAX_SHARE_IMAGES {
+            return Err(format!(
+                "一轮至多发 {} 张网页图片",
+                crate::agent::contract::MAX_SHARE_IMAGES
+            ));
+        }
+    }
+
     if let Some(ops) = obj.get("memory_ops") {
         let ops = ops.as_array().ok_or("memory_ops 必须是数组")?;
         if ops.len() > MAX_MEMORY_OPS {
@@ -247,13 +274,29 @@ pub fn validate_structure(args: &Value) -> Result<(), String> {
     }
 
     if should_reply {
-        if !has_text && sends == 0 {
+        if !has_text && sends == 0 && shares == 0 {
             return Err("should_reply=true 时正文与表情不能同时为空".into());
         }
-    } else if has_text || sends > 0 {
-        return Err("should_reply=false 时不许带正文或表情".into());
+    } else if has_text || sends > 0 || shares > 0 {
+        return Err("should_reply=false 时不许带正文、表情或图片".into());
     }
     Ok(())
+}
+
+/// A shared picture must actually be staged in this group's `img/` folder.
+/// Checked only when this server runs in the group's own workspace (how agy
+/// starts it); the executor checks again before sending.
+fn missing_shared_image(scope: &Scope, args: &Value) -> Option<String> {
+    let cwd = std::env::current_dir().ok()?;
+    if cwd.file_name()?.to_str()? != scope.group_id {
+        return None;
+    }
+    args.get("share_images")?
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .filter_map(crate::agent::contract::share_image_name)
+        .find(|name| !cwd.join("img").join(name).is_file())
 }
 
 /// Wrap an answer in the tool-result shape the other tools use.
@@ -298,7 +341,14 @@ pub async fn call_submit(store: &SqliteStore, scope: &Scope, args: &Value) -> Va
     };
     let normalized = normalize_submission(args);
     let args = &normalized;
-    let outcome = arm_check.and_then(|()| validate_structure(args));
+    let outcome = arm_check
+        .and_then(|()| validate_structure(args))
+        .and_then(|()| match missing_shared_image(scope, args) {
+            Some(name) => Err(format!(
+                "share_images 里的 {name} 不存在：只能发本群 fetch_url 刚存下的配图"
+            )),
+            None => Ok(()),
+        });
     let (verdict, reason) = match &outcome {
         Ok(()) => ("accepted", String::new()),
         Err(r) => ("rejected", r.clone()),
@@ -521,6 +571,38 @@ mod tests {
         assert!(validate_structure(&json!({"should_reply": false, "reply_parts": ["x"]})).is_err());
         assert!(validate_structure(&json!({"should_reply": false, "reply_parts": []})).is_ok());
         assert!(validate_structure(&json!({"should_reply": true, "reply_parts": ["好"]})).is_ok());
+    }
+
+    #[test]
+    fn structure_accepts_shared_pictures_and_rejects_other_files() {
+        assert!(
+            validate_structure(&json!({
+                "should_reply": true,
+                "share_images": ["/data/agy-projects/1/img/web-0123456789abcdef.jpg"]
+            }))
+            .is_ok()
+        );
+        for bad in [
+            json!(["/etc/passwd"]),
+            json!("web-0123456789abcdef.jpg"),
+            json!([1]),
+        ] {
+            assert!(
+                validate_structure(
+                    &json!({"should_reply": true, "reply_parts": ["看"], "share_images": bad})
+                )
+                .is_err()
+            );
+        }
+        let four: Vec<String> = (0..4).map(|n| format!("web-{n:016x}.jpg")).collect();
+        assert!(validate_structure(&json!({"should_reply": true, "share_images": four})).is_err());
+        assert!(
+            validate_structure(&json!({
+                "should_reply": false,
+                "share_images": ["web-0123456789abcdef.jpg"]
+            }))
+            .is_err()
+        );
     }
 
     #[test]

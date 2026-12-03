@@ -32,6 +32,8 @@ pub const MAX_STICKER_OPS: usize = 8;
 pub const MAX_STICKER_SENDS: usize = 3;
 /// A sticker hash is `sha256` lowercase hex, so 64 characters and nothing else.
 pub const STICKER_HASH_CHARS: usize = 64;
+/// Maximum web pictures (staged by `fetch_url`) shared in one turn.
+pub const MAX_SHARE_IMAGES: usize = 3;
 /// Maximum characters of an `ignore` reason, for audit only.
 pub const MAX_STICKER_REASON_CHARS: usize = 120;
 /// Maximum source refs per memory proposal.
@@ -59,6 +61,10 @@ pub struct AgentOutputRaw {
     pub memory_ops: Option<Vec<MemoryOpRaw>>,
     #[serde(default)]
     pub sticker_ops: Option<Vec<StickerOpRaw>>,
+    /// Web pictures `fetch_url` staged in the group's `img/` folder that she
+    /// wants to post, by file name (`web-<16 hex>.jpg`).
+    #[serde(default)]
+    pub share_images: Option<Vec<String>>,
     /// Batch-local `message_ref` the reply mainly answers; the first sent
     /// part carries a OneBot `reply` segment pointing at it.
     #[serde(default)]
@@ -248,6 +254,8 @@ pub struct AgentOutput {
     pub memory_ops: Vec<MemoryOp>,
     /// Sticker actions in the order the model asked for them.
     pub sticker_ops: Vec<StickerOp>,
+    /// Normalised `web-<16 hex>.jpg` names of staged web pictures to post.
+    pub share_images: Vec<String>,
     /// Validated quote target (`message_ref` inside this batch), if any.
     pub quote_ref: Option<String>,
     /// Per-part quotes that survived validation, aligned to `reply_parts`
@@ -363,7 +371,43 @@ pub fn is_bare_refusal(raw: &str) -> bool {
         .get("sticker_ops")
         .and_then(|v| v.as_array())
         .is_some_and(|ops| !ops.is_empty());
-    parts_empty && text_empty && !sticker
+    let shared = obj
+        .get("share_images")
+        .and_then(|v| v.as_array())
+        .is_some_and(|names| !names.is_empty());
+    parts_empty && text_empty && !sticker && !shared
+}
+
+/// The bare file name of a staged web picture, normalised to
+/// `web-<16 lowercase hex>.jpg`. Accepts the full path `fetch_url` printed,
+/// the name with or without `.jpg`, any case. Anything else is not a web
+/// picture `fetch_url` staged and yields `None`.
+pub fn share_image_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let base = trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase();
+    let stem = base.strip_suffix(".jpg").unwrap_or(&base);
+    let hex = stem.strip_prefix("web-")?;
+    (hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| format!("web-{hex}.jpg"))
+}
+
+/// Normalise, de-duplicate and cap the pictures she wants to share. A name
+/// that is not a staged web picture is dropped and counted.
+fn validate_share_images(raw: Vec<String>, rejections: &mut Rejections) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for name in raw {
+        match share_image_name(&name) {
+            Some(name) if out.contains(&name) => {}
+            Some(_) if out.len() >= MAX_SHARE_IMAGES => rejections.push(RejectReason::TooManyOps),
+            Some(name) => out.push(name),
+            None => rejections.push(RejectReason::Malformed),
+        }
+    }
+    out
 }
 
 /// Rejection counters for one validation pass.
@@ -486,10 +530,17 @@ pub fn validate_value(value: &Value, scope: &ValidationScope) -> Result<Validate
         &mut rejections,
     );
 
+    let share_images = validate_share_images(
+        raw.share_images.clone().unwrap_or_default(),
+        &mut rejections,
+    );
+
     // A sticker-only reply is legitimate: she may answer with a picture and no
     // words. Only when there is neither text nor a sticker send is the reply
     // empty. Where the send lands in the message order is the turn's business.
-    let wants_sticker_send = sticker_ops.iter().any(|op| op.op == StickerOpKind::Send);
+    // A shared web picture counts the same way.
+    let wants_sticker_send =
+        sticker_ops.iter().any(|op| op.op == StickerOpKind::Send) || !share_images.is_empty();
 
     // The bot never sends an empty reply merely because the model said to reply.
     if should_reply && reply_parts.is_empty() && !wants_sticker_send {
@@ -601,6 +652,7 @@ pub fn validate_value(value: &Value, scope: &ValidationScope) -> Result<Validate
             topic_state,
             memory_ops,
             sticker_ops,
+            share_images,
             quote_ref,
             part_quotes,
             poke_ref,
@@ -675,7 +727,20 @@ pub fn validate_with_salvage(
         &mut rejections,
         &mut report,
     );
-    let wants_sticker_send = sticker_ops.iter().any(|op| op.op == StickerOpKind::Send);
+    // Lenient read: keep the string entries, skip anything else.
+    let share_raw: Vec<String> = value
+        .get("share_images")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let share_images = validate_share_images(share_raw, &mut rejections);
+    let wants_sticker_send =
+        sticker_ops.iter().any(|op| op.op == StickerOpKind::Send) || !share_images.is_empty();
 
     if should_reply && reply_parts.is_empty() && !wants_sticker_send {
         // Everything that made it through was dropped, so there is nothing to
@@ -704,6 +769,7 @@ pub fn validate_with_salvage(
                 topic_state,
                 memory_ops,
                 sticker_ops,
+                share_images,
                 quote_ref,
                 part_quotes,
                 poke_ref,

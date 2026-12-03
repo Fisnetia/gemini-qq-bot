@@ -383,6 +383,30 @@ impl TurnExecutor {
             }
         }
 
+        // Shared web pictures: only files `fetch_url` staged in this group's
+        // img/ folder. Each is copied next to the generated pictures so the
+        // existing plain-picture send path (outbox kind 'image') carries it.
+        let mut image_sends: Vec<String> = Vec::new();
+        if validated.output.should_reply {
+            for name in &validated.output.share_images {
+                match self.stage_shared_image(&job.group_id, name) {
+                    Some(file) => image_sends.push(file),
+                    None => {
+                        let _ = self
+                            .store
+                            .audit(
+                                "system",
+                                &format!("image.share.dropped.{name}"),
+                                Some(&self.bot_id),
+                                Some(&job.group_id),
+                                crate::now_unix(),
+                            )
+                            .await;
+                    }
+                }
+            }
+        }
+
         if !validated.output.should_reply {
             let _ = self.store.delete_pending(&covered).await;
             self.note_silence(job, call_id, "declined").await;
@@ -393,7 +417,7 @@ impl TurnExecutor {
         let parts = validated.output.reply_parts.clone();
         // A sticker-only reply is legitimate: she may answer with a picture and no
         // words. Only an entirely empty reply is silent.
-        if parts.is_empty() && sticker_sends.is_empty() {
+        if parts.is_empty() && sticker_sends.is_empty() && image_sends.is_empty() {
             let _ = self.store.delete_pending(&covered).await;
             self.note_silence(job, call_id, "empty").await;
             log_timing("silent", 0);
@@ -883,7 +907,11 @@ impl TurnExecutor {
             kept_quote_ids.push(part_quote_ids.get(index).cloned().unwrap_or(None));
         }
         let parts = kept_parts;
-        if replay_blocked > 0 && parts.is_empty() && sticker_sends.is_empty() {
+        if replay_blocked > 0
+            && parts.is_empty()
+            && sticker_sends.is_empty()
+            && image_sends.is_empty()
+        {
             let _ = self
                 .store
                 .audit(
@@ -921,11 +949,12 @@ impl TurnExecutor {
         }
         let ids = match self
             .outbox
-            .enqueue_mixed(
+            .enqueue_reply(
                 &self.bot_id,
                 &job.group_id,
                 &job.batch_id,
                 &parts,
+                &image_sends,
                 &sticker_sends,
                 &part_quote_refs,
                 crate::now_unix(),
@@ -1039,5 +1068,27 @@ impl TurnExecutor {
         }
         log_timing("replied", send_started.elapsed().as_millis());
         Ok(TurnResult::Replied)
+    }
+}
+
+impl TurnExecutor {
+    /// Copy one web picture `fetch_url` staged in this group's `img/` folder
+    /// next to the generated pictures, where the plain-picture send path
+    /// reads from. Returns the bare file name to enqueue, or `None` when the
+    /// name is not a staged web picture or the file is gone.
+    pub(super) fn stage_shared_image(&self, group_id: &str, name: &str) -> Option<String> {
+        // The contract normalised the name already; checking again keeps the
+        // file system out of reach of anything that is not `web-<hex>.jpg`.
+        let name = contract::share_image_name(name)?;
+        let source = self.project_dir(group_id).join("img").join(&name);
+        if !source.is_file() {
+            return None;
+        }
+        std::fs::create_dir_all(&self.imagegen_dir).ok()?;
+        let target = self.imagegen_dir.join(&name);
+        if !target.is_file() {
+            std::fs::copy(&source, &target).ok()?;
+        }
+        Some(name)
     }
 }

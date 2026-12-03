@@ -1049,3 +1049,63 @@ fn alias_that_is_only_control_chars_is_dropped() {
     let v = validate_value(&doc, &scope()).expect("通过校验");
     assert!(v.output.nicknames.is_empty(), "净空后的别名不落库");
 }
+
+#[test]
+fn share_image_names_normalise_from_paths_and_case() {
+    assert_eq!(
+        share_image_name("/data/agy-projects/718432457/img/web-BC65FAD5100C4B80.jpg").as_deref(),
+        Some("web-bc65fad5100c4b80.jpg")
+    );
+    assert_eq!(
+        share_image_name("web-bc65fad5100c4b80").as_deref(),
+        Some("web-bc65fad5100c4b80.jpg")
+    );
+    assert_eq!(
+        share_image_name(r"C:\x\img\web-bc65fad5100c4b80.jpg").as_deref(),
+        Some("web-bc65fad5100c4b80.jpg")
+    );
+    for bad in [
+        "bc65fad5100c4b80.jpg",
+        "web-bc65.jpg",
+        "web-zz65fad5100c4b80.jpg",
+        "../web-bc65fad5100c4b80.jpg/..",
+        "/etc/passwd",
+        "",
+    ] {
+        assert_eq!(share_image_name(bad), None, "{bad}");
+    }
+}
+
+/// A reply that only shares a picture is a real reply, like a sticker-only one.
+#[test]
+fn a_picture_only_reply_is_kept_and_bad_names_are_dropped() {
+    let doc = serde_json::json!({
+        "should_reply": true,
+        "share_images": [
+            "web-0123456789abcdef.jpg",
+            "WEB-0123456789ABCDEF",
+            "/etc/passwd"
+        ]
+    });
+    let v = validate_value(&doc, &scope()).expect("通过校验");
+    assert!(v.output.should_reply);
+    assert_eq!(
+        v.output.share_images,
+        vec!["web-0123456789abcdef.jpg".to_string()]
+    );
+    assert!(v.rejections.reasons.contains(&RejectReason::Malformed));
+    assert!(!is_bare_refusal(&doc.to_string()));
+}
+
+#[test]
+fn shared_pictures_are_capped() {
+    let mut doc = ok_doc();
+    doc["share_images"] = serde_json::json!(
+        (0..5)
+            .map(|n| format!("web-{n:016x}.jpg"))
+            .collect::<Vec<_>>()
+    );
+    let v = validate_value(&doc, &scope()).expect("通过校验");
+    assert_eq!(v.output.share_images.len(), MAX_SHARE_IMAGES);
+    assert!(v.rejections.reasons.contains(&RejectReason::TooManyOps));
+}

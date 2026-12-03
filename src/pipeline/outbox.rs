@@ -114,7 +114,37 @@ impl Outbox {
         part_quotes: &[Option<&str>],
         now: i64,
     ) -> crate::error::BotResult<Vec<String>> {
-        let total = parts.len() + sticker_hashes.len();
+        self.enqueue_reply(
+            bot_id,
+            group_id,
+            batch_id,
+            parts,
+            &[],
+            sticker_hashes,
+            part_quotes,
+            now,
+        )
+        .await
+    }
+
+    /// [`Self::enqueue_mixed`] with shared pictures: text, then the
+    /// pictures she shares (bare file names under the imagegen output
+    /// directory, sent as plain pictures), then stickers. The pictures are
+    /// what the words are about, so they follow the words directly and the
+    /// sticker, as ever, comes last.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn enqueue_reply(
+        &self,
+        bot_id: &str,
+        group_id: &str,
+        batch_id: &str,
+        parts: &[String],
+        image_files: &[String],
+        sticker_hashes: &[String],
+        part_quotes: &[Option<&str>],
+        now: i64,
+    ) -> crate::error::BotResult<Vec<String>> {
+        let total = parts.len() + image_files.len() + sticker_hashes.len();
         let count = i64::try_from(total).unwrap_or(i64::MAX);
         let mut rows = Vec::with_capacity(total);
         for (index, text) in parts.iter().enumerate() {
@@ -131,13 +161,27 @@ impl Outbox {
                 quote_message_id: part_quotes.get(index).copied().flatten(),
             });
         }
-        let mut sticker_quote = if parts.is_empty() {
+        for (offset, file) in image_files.iter().enumerate() {
+            rows.push(crate::store::OutboxPart {
+                bot_id,
+                group_id,
+                batch_id,
+                text: "",
+                part_index: i64::try_from(parts.len() + offset).unwrap_or(i64::MAX),
+                part_count: count,
+                now,
+                sticker_hash: None,
+                image_file: Some(file.as_str()),
+                quote_message_id: None,
+            });
+        }
+        let mut sticker_quote = if parts.is_empty() && image_files.is_empty() {
             part_quotes.first().copied().flatten()
         } else {
             None
         };
         for (offset, hash) in sticker_hashes.iter().enumerate() {
-            let index = parts.len() + offset;
+            let index = parts.len() + image_files.len() + offset;
             rows.push(crate::store::OutboxPart {
                 bot_id,
                 group_id,
@@ -471,6 +515,40 @@ mod tests {
         let row = store.get_outbox(&id).await.expect("读").expect("存在");
         assert_eq!(row.state, "unknown");
         assert!(outbox.deliverable(10).await.expect("读").is_empty());
+    }
+
+    #[tokio::test]
+    async fn shared_pictures_follow_the_text_and_precede_the_sticker() {
+        let (store, _dir) = store().await;
+        let outbox = Outbox::new(Arc::clone(&store));
+        let ids = outbox
+            .enqueue_reply(
+                "1",
+                "100",
+                "share1",
+                &["看这张".into()],
+                &["web-0123456789abcdef.jpg".into()],
+                &["a".repeat(64)],
+                &[Some("55")],
+                60,
+            )
+            .await
+            .expect("入队");
+        assert_eq!(ids.len(), 3);
+        let rows: Vec<_> =
+            futures_util::future::join_all(ids.iter().map(|id| store.get_outbox(id)))
+                .await
+                .into_iter()
+                .map(|r| r.expect("读").expect("存在"))
+                .collect();
+        assert_eq!(rows[0].kind, "text");
+        assert_eq!(rows[0].quote_message_id.as_deref(), Some("55"));
+        assert_eq!(rows[1].kind, "image");
+        assert_eq!(rows[1].text, "web-0123456789abcdef.jpg");
+        assert_eq!(rows[1].part_index, 1);
+        assert_eq!(rows[2].kind, "sticker");
+        assert_eq!(rows[2].part_index, 2);
+        assert!(rows.iter().all(|r| r.part_count == 3));
     }
 
     #[tokio::test]

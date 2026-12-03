@@ -168,7 +168,9 @@ impl Page {
         );
         out.push_str(&format!("网址：{}\n", self.url));
         if self.is_image {
-            out.push_str("这个链接本身就是一张图片，用 read_file 打开下面的文件就能看到：\n");
+            out.push_str(
+                "这个链接本身就是一张图片，用 read_file 打开下面的文件就能看到；想发到群里，把文件名填进 submit_reply 的 share_images：\n",
+            );
             for path in &self.images {
                 out.push_str(&format!("- {path}\n"));
             }
@@ -192,7 +194,9 @@ impl Page {
             }
         }
         if !self.images.is_empty() {
-            out.push_str("配图（用 read_file 打开这些文件就能看到）：\n");
+            out.push_str(
+                "配图（用 read_file 打开这些文件就能看到；想发到群里，把文件名填进 submit_reply 的 share_images）：\n",
+            );
             for path in &self.images {
                 out.push_str(&format!("- {path}\n"));
             }

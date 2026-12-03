@@ -1025,6 +1025,7 @@ fn payload_is_bare_refusal(args_json: &str) -> bool {
             .map(|t| t.trim().is_empty())
             .unwrap_or(true)
         && empty_array("sticker_ops")
+        && empty_array("share_images")
 }
 
 /// What the MCP-channel resident loop should do with this turn now.
