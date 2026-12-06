@@ -439,6 +439,11 @@ pub fn render(batch: &PromptBatch) -> String {
                 out.push('\n');
             }
         }
+        if batch.images.lines.iter().any(|l| !l.contains("表情 #")) {
+            out.push_str(
+                "没标「表情」的图也可能是表情包：有人会把表情、梗图、反应图当普通图片发。一看就是拿来表达情绪、没配文也没人问的，照样只当语气，别描述画面；真照片、截图、晒的东西正常聊。\n",
+            );
+        }
         if batch.images.unavailable > 0 {
             out.push_str(&format!(
                 "另有 {} 张图片没能取到：不要评价它们（不要说糊、暗、看不清），不要推断其内容，就当它们不存在。\n",

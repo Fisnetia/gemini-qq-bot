@@ -739,7 +739,7 @@ async fn prepare_image_context(
             // Photos and stickers have separate budgets. A sticker used to
             // consume one of the four picture slots, so a mixed batch dropped
             // a photo while the sticker still got described.
-            let sticker = sub_type.as_deref() == Some("1");
+            let sticker = crate::app::preflight::flag_is_sticker(sub_type.as_deref());
             let over_budget = if sticker {
                 stickers += 1;
                 stickers > crate::app::preflight::MAX_STICKERS_PER_CALL
@@ -778,14 +778,21 @@ async fn prepare_image_context(
                 .clone()
                 .unwrap_or_else(|| prepared.bytes.clone());
             let hash = crate::memory::stickers::hash_bytes(&raw);
-            // QQ's flag decides what this is. When the flag is absent she
-            // decides instead: the picture is staged with a handle, and her
-            // `sticker_keep` verdict is the gate a photo would fail.
-            let kind = crate::app::preflight::resolve_kind(sub_type.as_deref(), "sticker");
+            // QQ's flag decides, except that a sticker sent as a plain picture
+            // is recognised by its animation or by its bytes already being in
+            // the cache. When the flag is absent she decides instead: the
+            // picture is staged with a handle, and her `sticker_keep` verdict
+            // is the gate a photo would fail.
+            let cached = store.sticker_by_hash(bot_id, &hash).await;
+            let kind = crate::app::preflight::classify_picture(
+                sub_type.as_deref(),
+                prepared.animated,
+                matches!(cached, Ok(Some(_))),
+            );
             let short = &hash[..hash.len().min(8)];
 
             if kind == "sticker" {
-                match store.sticker_by_hash(bot_id, &hash).await {
+                match cached {
                     Ok(Some(row)) if row.kept == crate::store::KEPT_YES => {
                         let tag = tag_from_row(&row);
                         lines.push(format!(

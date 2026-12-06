@@ -92,6 +92,29 @@ pub fn resolve_kind(sub_type: Option<&str>, model_kind: &str) -> String {
     }
 }
 
+/// Whether QQ's flag alone says "sticker". `1` is a saved sticker; `7` and `11`
+/// are what the client's suggested and store stickers arrive as (every one
+/// seen in the group log through 2026-12-07 was a sticker).
+pub fn flag_is_sticker(sub_type: Option<&str>) -> bool {
+    matches!(sub_type, Some("1" | "7" | "11"))
+}
+
+/// What a downloaded picture is, once its bytes can testify too.
+///
+/// The flag is right whenever it says sticker, but `0` is not proof of a
+/// photo: some clients send a saved sticker as a plain picture. On 2026-12-06
+/// the same file arrived as `1` from one member and `0` from another, and she
+/// narrated the second one as if it were a photo. Two facts overrule `0`:
+/// the picture is animated, or the sticker cache already holds these exact
+/// bytes. A still meme nobody has sent as a sticker looks like any photo
+/// here; the prompt asks her to judge those.
+pub fn classify_picture(sub_type: Option<&str>, animated: bool, in_cache: bool) -> String {
+    if flag_is_sticker(sub_type) || animated || in_cache {
+        return "sticker".to_string();
+    }
+    resolve_kind(sub_type, "sticker")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -106,6 +129,22 @@ mod tests {
         // No flag at all: the model is the only witness, so it keeps the call.
         assert_eq!(resolve_kind(None, "sticker"), "sticker");
         assert_eq!(resolve_kind(None, "screenshot"), "screenshot");
+    }
+
+    #[test]
+    fn a_sticker_sent_as_a_plain_picture_is_still_a_sticker() {
+        // A still photo flagged 0 stays a photo.
+        assert_eq!(classify_picture(Some("0"), false, false), "photo");
+        // The same flag on a GIF, or on bytes the cache already holds.
+        assert_eq!(classify_picture(Some("0"), true, false), "sticker");
+        assert_eq!(classify_picture(Some("0"), false, true), "sticker");
+        // Flags that only stickers carry.
+        for flag in ["1", "7", "11"] {
+            assert_eq!(classify_picture(Some(flag), false, false), "sticker");
+        }
+        // Unknown flags stay visible; a missing flag keeps the sticker handle.
+        assert_eq!(classify_picture(Some("10"), false, false), "image:10");
+        assert_eq!(classify_picture(None, false, false), "sticker");
     }
 
     fn tag(kind: &str, self_ref: &str) -> ImageTag {

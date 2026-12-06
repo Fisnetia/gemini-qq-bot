@@ -118,6 +118,70 @@ async fn image_bundle_is_bounded_and_staged_as_files_for_the_agent() {
     assert_eq!(images.sticker_hashes.len(), 4);
 }
 
+/// The owner's client sends saved stickers flagged as plain pictures
+/// (2026-12-06). An animated one must reach her marked as a sticker, while a
+/// still picture with the same flag stays a photo.
+#[tokio::test]
+async fn an_animated_picture_flagged_as_a_photo_is_marked_as_a_sticker() {
+    async fn lines_for(bytes: Vec<u8>) -> (PromptImages, Vec<TaggedImage>) {
+        let fetcher = FixtureFetcher {
+            bytes,
+            calls: AtomicUsize::new(0),
+        };
+        let mut posted = message("raw-1", "u1", "", 1);
+        for segment in &mut posted.segments {
+            if let Segment::Image { url, sub_type, .. } = segment {
+                *url = Some("https://media.example/a".to_string());
+                *sub_type = Some("0".to_string());
+            }
+        }
+        let dir = tempfile::tempdir().expect("tmp");
+        let pool = crate::store::migrations::open_and_migrate(&dir.path().join("bot.sqlite3"))
+            .await
+            .expect("迁移");
+        let store = SqliteStore::new(pool);
+        prepare_image_context(
+            &fetcher,
+            &[posted],
+            1024 * 1024,
+            1_000_000,
+            &store,
+            "1",
+            &dir.path().join("projects").join("100"),
+        )
+        .await
+    }
+
+    let mut gif = Vec::new();
+    {
+        let mut encoder = image::codecs::gif::GifEncoder::new(&mut gif);
+        for shade in [20u8, 220] {
+            encoder
+                .encode_frame(image::Frame::new(image::RgbaImage::from_pixel(
+                    16,
+                    16,
+                    image::Rgba([shade, 80, 120, 255]),
+                )))
+                .expect("encode frame");
+        }
+    }
+    let (images, tagged) = lines_for(gif).await;
+    assert!(images.lines[0].contains("表情 #"), "{:?}", images.lines);
+    assert_eq!(tagged[0].tag.kind, "sticker");
+
+    let mut png = Vec::new();
+    image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+        16,
+        16,
+        image::Rgba([40, 80, 120, 255]),
+    ))
+    .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+    .expect("encode png");
+    let (images, tagged) = lines_for(png).await;
+    assert!(!images.lines[0].contains("表情 #"), "{:?}", images.lines);
+    assert_eq!(tagged[0].tag.kind, "photo");
+}
+
 #[test]
 fn prompt_refs_are_batch_local_and_sequential() {
     let messages = vec![
