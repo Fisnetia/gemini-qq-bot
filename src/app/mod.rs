@@ -312,6 +312,7 @@ impl App {
             .with_digest(Arc::clone(&digest))
             .with_pacing(Arc::clone(&pacing))
             .with_call_names(config.file.bot_call_names.clone())
+            .with_ignored_users(config.file.ignored_user_ids.clone())
             .with_resident(Arc::clone(&resident))
             .with_connection(connection.clone())
             .with_running_turns(Arc::clone(&running_turns))

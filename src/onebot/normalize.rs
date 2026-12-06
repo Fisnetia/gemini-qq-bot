@@ -149,6 +149,8 @@ pub enum SkipReason {
     Empty,
     /// SnowLuma's own status trigger, which it also forwards as a group message.
     SnowLumaCommand,
+    /// The sender is on the operator's ignore list.
+    IgnoredUser,
 }
 
 impl SkipReason {
@@ -161,6 +163,7 @@ impl SkipReason {
             SkipReason::GroupInactive => "group_inactive",
             SkipReason::Empty => "empty",
             SkipReason::SnowLumaCommand => "snowluma_command",
+            SkipReason::IgnoredUser => "ignored_user",
         }
     }
 }

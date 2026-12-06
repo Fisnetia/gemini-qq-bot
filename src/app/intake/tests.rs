@@ -1713,6 +1713,50 @@ async fn addressed_only_pace_holds_ambient_but_addressed_claims() {
     assert!(!jobs.is_empty(), "被 @ 后整窗都应被认领");
 }
 
+/// An ignored sender leaves no trace: no pending row, no group log line, even
+/// when the message @s her or is a poke. The owner cannot be ignored.
+#[tokio::test]
+async fn ignored_senders_are_dropped_before_anything_is_stored() {
+    let (intake, store, _dir) = intake_with_budget(60).await;
+    let intake = intake.with_ignored_users(vec!["8".into(), " 9 ".into(), OWNER.into()]);
+
+    for (user, id) in [("8", "i1"), ("9", "i2")] {
+        assert_eq!(
+            intake
+                .handle(&group_event_mentioning_bot("500", user, id, "在吗"))
+                .await,
+            IntakeOutcome::Skipped("ignored_user")
+        );
+    }
+    let poke = serde_json::json!({
+        "post_type": "notice", "notice_type": "notify", "sub_type": "poke",
+        "group_id": 500, "user_id": 8, "target_id": BOT.parse::<i64>().expect("数字"),
+        "time": 1
+    });
+    assert_eq!(
+        intake.handle(&poke).await,
+        IntakeOutcome::Skipped("ignored_user")
+    );
+    assert!(
+        store
+            .pending_for_group(BOT, "500")
+            .await
+            .expect("读")
+            .is_empty()
+    );
+
+    intake
+        .handle(&group_event("500", "7", "k1", "别人照常"))
+        .await;
+    intake
+        .handle(&group_event("500", OWNER, "k2", "主人照常"))
+        .await;
+    assert_eq!(
+        store.pending_for_group(BOT, "500").await.expect("读").len(),
+        2
+    );
+}
+
 #[tokio::test]
 async fn addressed_only_owner_and_name_call_do_not_trigger() {
     let (intake, store, _dir) = intake_with_budget(60).await;

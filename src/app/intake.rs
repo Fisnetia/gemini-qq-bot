@@ -112,6 +112,8 @@ pub struct Intake {
     /// The bot's call names: a message whose text contains one counts
     /// as addressed to her (see `text_names_bot`). Empty in tests.
     call_names: Vec<String>,
+    /// Senders dropped before anything is stored (`ignored_user_ids`).
+    ignored_users: std::collections::HashSet<String>,
     /// Cached relevance verdicts for ambient windows: group → (widest
     /// row id, verdict). A window is re-judged only when a new row widens
     /// it — the verdict is a statement about the text, and the text has
@@ -209,6 +211,7 @@ impl Intake {
             damper_wait_marks: std::sync::Mutex::new(std::collections::HashMap::new()),
             flood_marks: std::sync::Mutex::new(std::collections::HashSet::new()),
             call_names: Vec::new(),
+            ignored_users: std::collections::HashSet::new(),
             ambient_claims: std::sync::Mutex::new(std::collections::HashMap::new()),
             relevance_marks: std::sync::Mutex::new(std::collections::HashMap::new()),
             flood_backgrounds: std::sync::Arc::new(std::sync::Mutex::new(
@@ -243,6 +246,17 @@ impl Intake {
     /// addressed). Built outside so tests can leave it empty.
     pub fn with_call_names(mut self, call_names: Vec<String>) -> Self {
         self.call_names = call_names;
+        self
+    }
+
+    /// Attach the operator's ignore list. The owner is dropped from it: a
+    /// mistyped id must not lock the owner out of their own bot.
+    pub fn with_ignored_users(mut self, ids: Vec<String>) -> Self {
+        self.ignored_users = ids
+            .into_iter()
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty() && *id != self.owner_qq_id)
+            .collect();
         self
     }
 
@@ -487,6 +501,17 @@ impl Intake {
                 SkipReason::PrivateMessage
             };
             return IntakeOutcome::Skipped(skip.as_str());
+        }
+
+        // Ignored senders stop here, before dedupe, the log and the pool: she
+        // never sees the message (pokes included, they were rewritten above),
+        // and its pictures are never fetched.
+        if event
+            .user_id
+            .as_deref()
+            .is_some_and(|id| self.ignored_users.contains(id))
+        {
+            return IntakeOutcome::Skipped(SkipReason::IgnoredUser.as_str());
         }
 
         let message_id = match event.message_id.as_deref() {

@@ -243,6 +243,7 @@ npm run build        # 产物在 web/dist/
 | `flood_enabled` | 泄洪摘要开关 |
 | `reply_quote_enabled` | 回复是否带引用 |
 | `bot_call_names` | 喊这些名字也算点名（默认 `["Gemini"]`） |
+| `ignored_user_ids` | 屏蔽名单：这些 QQ 号的消息直接丢弃，不入库、不回复、表情不收录（默认空） |
 | `heavy_group_ids` | 额度预测里权重翻倍的流量大户群 |
 | `no_submission_retry_groups` | 「整轮无提交」时允许独占重试一次的群（默认空 = 关闭） |
 | `resident_*` | 常驻会话的静默期 / 软顶 / 硬顶 / 每轮插入上限等 |

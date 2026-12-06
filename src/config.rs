@@ -183,6 +183,10 @@ pub struct FileConfig {
     /// they @ her). Matched as substrings, ASCII case-insensitively;
     /// feeds the intake shape's addressed flag.
     pub bot_call_names: Vec<String>,
+    /// QQ ids whose messages are dropped at the door, in every group: not
+    /// stored, not shown to her, not answered, their pictures never fetched
+    /// and so never offered as stickers. The owner is never ignored.
+    pub ignored_user_ids: Vec<String>,
 }
 
 impl Default for FileConfig {
@@ -218,6 +222,7 @@ impl Default for FileConfig {
             quota_degradation_enabled: true,
             respawn_backoff_enabled: true,
             bot_call_names: vec!["Gemini".to_string()],
+            ignored_user_ids: Vec::new(),
         }
     }
 }
