@@ -3583,6 +3583,35 @@ const PLAIN_CONTRACT: &str =
 /// The contract a model returns when it chooses not to answer.
 const DECLINE_CONTRACT: &str = r#"{"should_reply":false}"#;
 
+/// A session warmed after a deploy must open on this build's rules, not on the
+/// file the previous build left behind.
+#[tokio::test]
+async fn prewarm_refreshes_the_rules_before_the_session_opens() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let (executor, store) = executor_fixture(&dir).await;
+    let project = executor.project_dir("100");
+    std::fs::create_dir_all(&project).expect("目录");
+    let path = project.join("AGENTS.md");
+    std::fs::write(&path, "上个版本的规则").expect("写旧文件");
+    let group = store
+        .get_group("1", "100")
+        .await
+        .expect("读组")
+        .expect("应有组");
+
+    let warming = executor
+        .resident_prewarm(&group, crate::now_unix())
+        .await
+        .expect("应开始预热");
+    let on_disk = std::fs::read_to_string(&path).expect("读");
+    warming.abort();
+    executor.resident.close("100").await;
+    assert_eq!(
+        on_disk,
+        crate::agent::prompt::agents_md_with_persona(executor.output_channel, None)
+    );
+}
+
 /// One picture message as QQ delivers it: the placeholder text, no words.
 fn picture_message(ref_id: &str, flag: &str) -> IncomingMessage {
     let mut posted = message(ref_id, "u1", "", 1);

@@ -89,6 +89,13 @@ impl TurnExecutor {
         {
             return None;
         }
+        // Agy reads AGENTS.md once, when the session opens. Only the turn path
+        // used to refresh it, so the session warmed right after a deploy ran
+        // on the previous build's rules until it rotated (found 2026-12-07).
+        let persona = self.stored_persona(&group.group_id).await;
+        if let Err(error) = self.refresh_agents_md(&group.group_id, persona.as_deref()) {
+            tracing::warn!(group_id = %group.group_id, %error, "AGENTS.md 未能更新");
+        }
         let project_dir = self.project_dir(&group.group_id);
         let group_id = group.group_id.clone();
         let conversation_id = group.agy_conversation_id.clone();

@@ -11,6 +11,31 @@ impl TurnExecutor {
     pub fn project_dir(&self, group_id: &str) -> std::path::PathBuf {
         self.agy_projects_dir.join(group_id)
     }
+
+    /// The operator-stored character card for this group, if any. The owner's
+    /// private chat may have its own.
+    pub(super) async fn stored_persona(&self, group_id: &str) -> Option<String> {
+        if crate::onebot::private::private_user_id(group_id).is_some()
+            && let Some(card) = self.store.get_private_persona().await.ok().flatten()
+        {
+            return Some(card);
+        }
+        self.store.get_persona().await.ok().flatten()
+    }
+
+    /// Bring the group's `AGENTS.md` up to date with this build's contract and
+    /// the stored card. Rewrites the file only when it differs.
+    pub(super) fn refresh_agents_md(
+        &self,
+        group_id: &str,
+        persona: Option<&str>,
+    ) -> std::io::Result<std::path::PathBuf> {
+        crate::media::SandboxWorkspace::ensure_project_dir(
+            &self.project_dir(group_id),
+            &crate::agent::prompt::agents_md_with_persona(self.output_channel, persona),
+        )
+    }
+
     /// Write every tagged sticker's bytes under `sticker_dir` and cache its row.
     ///
     /// Failures are swallowed on purpose: a sticker that cannot be saved must never cost
@@ -443,15 +468,7 @@ impl TurnExecutor {
             .and_then(|s| s.mood_json.as_deref())
             .and_then(MoodState::from_json)
             .and_then(|m| m.label_or_none().map(|l| l.to_string()));
-        let private_persona = if crate::onebot::private::private_user_id(&job.group_id).is_some() {
-            self.store.get_private_persona().await.ok().flatten()
-        } else {
-            None
-        };
-        let persona = match private_persona {
-            Some(card) => Some(card),
-            None => self.store.get_persona().await.ok().flatten(),
-        };
+        let persona = self.stored_persona(&job.group_id).await;
 
         if let Ok(stored) = self
             .store
@@ -473,11 +490,9 @@ impl TurnExecutor {
         // written once (and only rewritten when the card changes) instead of being paid
         // for as prompt text on every turn.
         let project_dir = self.project_dir(&job.group_id);
-        if crate::media::SandboxWorkspace::ensure_project_dir(
-            &project_dir,
-            &crate::agent::prompt::agents_md_with_persona(self.output_channel, persona.as_deref()),
-        )
-        .is_err()
+        if self
+            .refresh_agents_md(&job.group_id, persona.as_deref())
+            .is_err()
         {
             let _ = self.store.release_events(&job.event_ids).await;
             return Err(TurnResult::AgentFailed);
