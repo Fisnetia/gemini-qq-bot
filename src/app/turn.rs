@@ -640,11 +640,16 @@ pub fn build_prompt_batch(
             message_ref: format!("m{}", i + 1),
             message_id: message.message_id.clone(),
             sender_id: message.sender_id.clone(),
-            image_count: message
-                .segments
-                .iter()
-                .filter(|seg| matches!(seg, Segment::Image { .. }))
-                .count(),
+            image_count: if images.sticker_refs.contains(&format!("m{}", i + 1)) {
+                // A sticker is not what the batch is discussing.
+                0
+            } else {
+                message
+                    .segments
+                    .iter()
+                    .filter(|seg| matches!(seg, Segment::Image { .. }))
+                    .count()
+            },
             quote_of: message.quote_of.clone(),
             received_at: None,
         })
@@ -657,6 +662,7 @@ pub fn build_prompt_batch(
             "本批主要在讨论 {message_ref} 的图片；如果你的回复是针对这张图，把那一段的 quote_ref 填 {message_ref}。"
         ),
     });
+    let sticker_only = is_wordless_sticker_batch(messages, &images.sticker_refs);
     let batch = PromptBatch {
         messages: prompt_messages,
         topic_state,
@@ -667,6 +673,7 @@ pub fn build_prompt_batch(
         images,
         sticker_offers,
         anchor_hint,
+        sticker_only,
         seed_brief: None,
         annex: None,
         flooded: false,
@@ -723,6 +730,7 @@ async fn prepare_image_context(
     let mut stats = crate::agent::prompt::ImagePrepStats::default();
     let mut lines: Vec<String> = Vec::new();
     let mut sticker_hashes: Vec<String> = Vec::new();
+    let mut sticker_refs: Vec<String> = Vec::new();
     let mut tagged: Vec<TaggedImage> = Vec::new();
     let mut unavailable = 0usize;
     let mut photos = 0usize;
@@ -731,6 +739,9 @@ async fn prepare_image_context(
     for (message_index, message) in messages.iter().enumerate() {
         let message_ref = format!("m{}", message_index + 1);
         let mut image_index = 0usize;
+        // Pictures of this message proven to be stickers: by the flag, or by
+        // the bytes below. Unflagged pictures she gets to judge do not count.
+        let mut known_stickers = 0usize;
         for segment in &message.segments {
             let Segment::Image { url, sub_type, .. } = segment else {
                 continue;
@@ -740,6 +751,7 @@ async fn prepare_image_context(
             // consume one of the four picture slots, so a mixed batch dropped
             // a photo while the sticker still got described.
             let sticker = crate::app::preflight::flag_is_sticker(sub_type.as_deref());
+            known_stickers += usize::from(sticker);
             let over_budget = if sticker {
                 stickers += 1;
                 stickers > crate::app::preflight::MAX_STICKERS_PER_CALL
@@ -784,10 +796,12 @@ async fn prepare_image_context(
             // picture is staged with a handle, and her `sticker_keep` verdict
             // is the gate a photo would fail.
             let cached = store.sticker_by_hash(bot_id, &hash).await;
+            let in_cache = matches!(cached, Ok(Some(_)));
+            known_stickers += usize::from(!sticker && (prepared.animated || in_cache));
             let kind = crate::app::preflight::classify_picture(
                 sub_type.as_deref(),
                 prepared.animated,
-                matches!(cached, Ok(Some(_))),
+                in_cache,
             );
             let short = &hash[..hash.len().min(8)];
 
@@ -865,6 +879,9 @@ async fn prepare_image_context(
                 }
             }
         }
+        if image_index > 0 && known_stickers == image_index {
+            sticker_refs.push(message_ref);
+        }
     }
 
     (
@@ -872,6 +889,7 @@ async fn prepare_image_context(
             lines,
             unavailable,
             sticker_hashes,
+            sticker_refs,
             stats,
         },
         tagged,
@@ -1098,9 +1116,9 @@ use self::gates::{
     AnchorItem, BatchAnchor, QUOTE_ANCHOR_MAX_NEWER, QUOTE_HOT_THREAD_SECONDS,
     REPLAY_CONTAINMENT_RATIO, REPLAY_DICE_THRESHOLD, REPLAY_MIN_CHARS, REPLAY_WINDOW_SECONDS,
     SEND_GATE_MAX_AGE_SECONDS, SEND_GATE_MAX_NEWER_MESSAGES, batch_anchor, bigram_dice,
-    ends_sentence_final, normalize_echo_text, normalize_for_replay, quote_drop_reason,
-    quote_echo_check, replay_match, replay_preview, replay_sim_bucket, replay_similarity,
-    segment_addresses_owner, send_gate_drop,
+    ends_sentence_final, is_wordless_sticker_batch, normalize_echo_text, normalize_for_replay,
+    quote_drop_reason, quote_echo_check, replay_match, replay_preview, replay_sim_bucket,
+    replay_similarity, segment_addresses_owner, send_gate_drop,
 };
 
 pub mod stickers;

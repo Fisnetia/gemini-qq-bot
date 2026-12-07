@@ -3583,6 +3583,112 @@ const PLAIN_CONTRACT: &str =
 /// The contract a model returns when it chooses not to answer.
 const DECLINE_CONTRACT: &str = r#"{"should_reply":false}"#;
 
+/// One picture message as QQ delivers it: the placeholder text, no words.
+fn picture_message(ref_id: &str, flag: &str) -> IncomingMessage {
+    let mut posted = message(ref_id, "u1", "", 1);
+    posted.text = "[图片]".to_string();
+    posted.received_at = crate::now_unix();
+    for segment in &mut posted.segments {
+        if let Segment::Image { sub_type, .. } = segment {
+            *sub_type = Some(flag.to_string());
+        }
+    }
+    posted
+}
+
+/// 2026-12-07: a lone sticker from the owner was answered with a sentence about
+/// its mood. Words never answer bare stickers; being addressed, a photo or any
+/// text in the batch keeps the reply.
+#[tokio::test]
+async fn words_never_answer_a_batch_of_bare_stickers() {
+    let mut addressed = picture_message("m1", "1");
+    addressed.mentions_bot = true;
+    addressed.segments.push(Segment::AtBot);
+    let mut words = message("m1", "u1", "好累", 0);
+    words.received_at = crate::now_unix();
+    let cases = [
+        ("lone sticker", vec![picture_message("m1", "1")], false),
+        (
+            "two stickers",
+            vec![picture_message("m1", "1"), picture_message("m2", "7")],
+            false,
+        ),
+        ("sticker with an @", vec![addressed], true),
+        ("photo", vec![picture_message("m1", "0")], true),
+        (
+            "sticker after words",
+            vec![words, picture_message("m2", "1")],
+            true,
+        ),
+    ];
+    for (name, messages, speaks) in cases {
+        let dir = tempfile::tempdir().expect("tmp");
+        let (executor, store) = executor_fixture(&dir).await;
+        let job = claimed_job(&store, &messages).await;
+        let result = finish_with(&executor, &store, &job, PLAIN_CONTRACT).await;
+        let rows = all_outbox_rows(&store).await;
+        if speaks {
+            assert_eq!(result, TurnResult::Replied, "{name}");
+            assert_eq!(rows.len(), 1, "{name}");
+        } else {
+            assert_eq!(result, TurnResult::Silent, "{name}");
+            assert!(rows.is_empty(), "{name}");
+            assert!(
+                audit_actions(&store)
+                    .await
+                    .iter()
+                    .any(|a| a.starts_with("reply.sticker_only.text_dropped.g100")),
+                "{name}"
+            );
+        }
+    }
+}
+
+/// A sticker may still answer a sticker: only the words are dropped.
+#[tokio::test]
+async fn a_sticker_may_answer_a_sticker_without_its_words() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let (executor, store) = executor_fixture(&dir).await;
+    let hash = "ab".repeat(32);
+    seed_library_row(&store, &hash, "", "无语", "白猫摊手", true).await;
+    let job = claimed_job(&store, &[picture_message("m1", "1")]).await;
+    let contract = format!(
+        r#"{{"should_reply":true,"reply_parts":["怎么啦"],"sticker_ops":[{{"op":"send","hash":"{}"}}]}}"#,
+        &hash[..8]
+    );
+    assert_eq!(
+        finish_with(&executor, &store, &job, &contract).await,
+        TurnResult::Replied
+    );
+    let rows = all_outbox_rows(&store).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].kind, "sticker");
+}
+
+/// The quote hint told her the batch was "about" a sticker. It may only name a
+/// picture that is not one.
+#[test]
+fn the_quote_hint_never_points_at_a_sticker() {
+    let hint = |sticker_refs: Vec<String>| {
+        let (batch, _) = build_prompt_batch(
+            &[picture_message("m1", "1")],
+            crate::memory::retrieval::MemoryContext::empty(),
+            None,
+            None,
+            None,
+            PromptImages {
+                sticker_refs,
+                ..PromptImages::default()
+            },
+            Vec::new(),
+            &std::collections::HashMap::new(),
+        );
+        (batch.anchor_hint.is_some(), batch.sticker_only)
+    };
+    assert_eq!(hint(vec!["m1".to_string()]), (false, true));
+    assert_eq!(hint(Vec::new()), (true, false));
+}
+
 #[tokio::test]
 async fn an_exhausted_fuse_denies_the_call_after_the_claim() {
     let dir = tempfile::tempdir().expect("tmp");

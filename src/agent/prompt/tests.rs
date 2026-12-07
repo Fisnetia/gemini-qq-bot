@@ -32,6 +32,7 @@ fn batch() -> PromptBatch {
         images: PromptImages::default(),
         sticker_offers: Vec::new(),
         anchor_hint: None,
+        sticker_only: false,
         seed_brief: None,
         annex: None,
         flooded: false,
@@ -443,6 +444,10 @@ fn images_are_announced_as_files_she_opens_herself() {
     assert!(prompt.contains("没标「表情」的图也可能是表情包"));
     b.images.lines.truncate(1);
     assert!(!render(&b).contains("没标「表情」的图也可能是表情包"));
+    // Stickers alone, aimed at nobody: the turn says words are off.
+    assert!(!render(&b).contains("不要发文字"));
+    b.sticker_only = true;
+    assert!(render(&b).contains("不要发文字"));
 }
 
 #[test]

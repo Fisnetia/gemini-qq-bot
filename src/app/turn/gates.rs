@@ -2,6 +2,8 @@
 //! resolution and echo checks, and the replay (near-duplicate) guard.
 //! Moved out of turn.rs verbatim (std-split-turn); logic unchanged.
 
+use crate::onebot::normalize::{IncomingMessage, Segment};
+
 /// Send-time freshness gate: a reply is dropped when the batch's newest
 /// message is older than this at the moment of sending. Agent turns on a
 /// long resumed conversation routinely take one to two minutes, so this age
@@ -42,6 +44,28 @@ pub enum BatchAnchor {
         message_ref: String,
         received_at: Option<i64>,
     },
+}
+
+/// Whether a batch is stickers and nothing else: no words, nobody addressing
+/// her, every picture known to be a sticker.
+///
+/// People toss stickers without meaning anything by them, and a sentence in
+/// answer to one reads as commentary on the picture, however it is phrased
+/// (2026-12-07: the owner posted a limp Miku GIF and got "主人怎么也一副生无
+/// 可恋的样子"). Such a batch may be answered with a sticker or not at all.
+/// A message joined to the turn later carries words, so it ends the rule.
+pub fn is_wordless_sticker_batch(messages: &[IncomingMessage], sticker_refs: &[String]) -> bool {
+    !messages.is_empty()
+        && messages.iter().enumerate().all(|(index, message)| {
+            !message.mentions_bot
+                && message.quote_of.is_none()
+                && sticker_refs.contains(&format!("m{}", index + 1))
+                && message.segments.iter().all(|segment| match segment {
+                    Segment::Image { .. } | Segment::AtOther { .. } => true,
+                    Segment::Text { text } => text.trim().is_empty(),
+                    _ => false,
+                })
+        })
 }
 
 /// Anchor detection shared by the prompt hint and the send-time fallback.

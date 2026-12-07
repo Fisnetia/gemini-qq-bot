@@ -414,7 +414,29 @@ impl TurnExecutor {
             return Err(TurnResult::Silent);
         }
 
-        let parts = validated.output.reply_parts.clone();
+        let mut parts = validated.output.reply_parts.clone();
+        // Words in answer to a batch of bare stickers are commentary on them,
+        // whatever they say: only a sticker may answer a sticker. Judged on the
+        // final message list, so a text that joined the turn lifts the rule.
+        if !parts.is_empty()
+            && is_wordless_sticker_batch(&messages, &prompt_batch.images.sticker_refs)
+        {
+            let _ = self
+                .store
+                .audit(
+                    "system",
+                    &format!(
+                        "reply.sticker_only.text_dropped.g{}.n{}",
+                        job.group_id,
+                        parts.len()
+                    ),
+                    Some(&self.bot_id),
+                    Some(&job.group_id),
+                    crate::now_unix(),
+                )
+                .await;
+            parts.clear();
+        }
         // A sticker-only reply is legitimate: she may answer with a picture and no
         // words. Only an entirely empty reply is silent.
         if parts.is_empty() && sticker_sends.is_empty() && image_sends.is_empty() {
@@ -553,11 +575,19 @@ impl TurnExecutor {
                     message_ref: format!("m{}", i + 1),
                     message_id: payload.message_id.clone(),
                     sender_id: payload.sender_id.clone(),
-                    image_count: payload
-                        .segments
-                        .iter()
-                        .filter(|seg| matches!(seg, Segment::Image { .. }))
-                        .count(),
+                    image_count: if prompt_batch
+                        .images
+                        .sticker_refs
+                        .contains(&format!("m{}", i + 1))
+                    {
+                        0
+                    } else {
+                        payload
+                            .segments
+                            .iter()
+                            .filter(|seg| matches!(seg, Segment::Image { .. }))
+                            .count()
+                    },
                     quote_of: payload.quote_of.clone(),
                     received_at: Some(payload.received_at),
                 })

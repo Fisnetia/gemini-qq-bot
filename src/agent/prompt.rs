@@ -54,6 +54,10 @@ pub struct PromptImages {
     /// plus ones already in her library. It is the only set a sticker op may
     /// name, so a model cannot reach the library by guessing.
     pub sticker_hashes: Vec<String>,
+    /// Refs (`mN`) of messages whose every picture is known to be a sticker.
+    /// Such a message is never what a batch is "about": see
+    /// `gates::is_wordless_sticker_batch` and the quote anchor.
+    pub sticker_refs: Vec<String>,
     /// Per-stage loss counters for the audit trail. The prompt never sees
     /// these; they exist so an image incident is diagnosable after the fact
     /// instead of collapsing into one opaque `unavailable` number.
@@ -136,6 +140,10 @@ pub struct PromptBatch {
     /// One-line hint naming the batch's quote anchor (the earlier message
     /// her reply most likely targets), rendered only when one was detected.
     pub anchor_hint: Option<String>,
+    /// Nobody said anything in this batch: stickers only, none of them aimed
+    /// at her. She may answer with a sticker or not at all; the commit step
+    /// drops any text.
+    pub sticker_only: bool,
     /// Enhanced brief for the first turn of a fresh conversation (rotation
     /// seeding): fold summary + active facts + a raw recent-message window.
     /// `None` on every ordinary continuation turn.
@@ -442,6 +450,11 @@ pub fn render(batch: &PromptBatch) -> String {
         if batch.images.lines.iter().any(|l| !l.contains("表情 #")) {
             out.push_str(
                 "没标「表情」的图也可能是表情包：有人会把表情、梗图、反应图当普通图片发。一看就是拿来表达情绪、没配文也没人问的，照样只当语气，别描述画面；真照片、截图、晒的东西正常聊。\n",
+            );
+        }
+        if batch.sticker_only {
+            out.push_str(
+                "这批只有表情，没人说话，也没人找你：不要发文字，顺着表情的情绪问「怎么啦」「累了吗」也不行，写了也不会发出去。想回应就只发一张表情（reply_parts 留空，用 sticker_ops），不想就 should_reply=false。收不收表情照常决定。\n",
             );
         }
         if batch.images.unavailable > 0 {
