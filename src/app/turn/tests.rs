@@ -1658,8 +1658,16 @@ async fn a_bare_refusal_rotation_leaves_the_group_free_to_answer() {
         .fetch_all(store.pool())
         .await
         .unwrap();
-    assert!(audits.iter().any(|a| a == "resident.session.retired.g100.bare_refusal"));
-    assert!(!audits.iter().any(|a| a.starts_with("resident.session.backoff.g100")));
+    assert!(
+        audits
+            .iter()
+            .any(|a| a == "resident.session.retired.g100.bare_refusal")
+    );
+    assert!(
+        !audits
+            .iter()
+            .any(|a| a.starts_with("resident.session.backoff.g100"))
+    );
 }
 
 #[tokio::test]
