@@ -659,7 +659,7 @@ pub fn build_prompt_batch(
             "本批消息引用了更早的一条消息；如果你的回复是针对被引用的内容，把那一段的 quote_ref 填 {via_ref}（引用它的那条消息），引用会挂在那条消息上。"
         ),
         BatchAnchor::Image { message_ref, .. } => format!(
-            "本批主要在讨论 {message_ref} 的图片；如果你的回复是针对这张图，把那一段的 quote_ref 填 {message_ref}。"
+            "如果你要回应 {message_ref} 的图片，把那一段的 quote_ref 填 {message_ref}。"
         ),
     });
     let sticker_only = is_wordless_sticker_batch(messages, &images.sticker_refs);

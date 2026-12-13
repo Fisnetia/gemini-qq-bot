@@ -442,6 +442,9 @@ fn images_are_announced_as_files_she_opens_herself() {
     // A picture without the sticker mark may still be a meme; a batch of
     // marked stickers alone does not need the reminder.
     assert!(prompt.contains("没标「表情」的图也可能是表情包"));
+    // A wordless photo is not a cue for exclamations, praise or guesses.
+    assert!(prompt.contains("不用每张都接"));
+    assert!(prompt.contains("别猜人家想干嘛"));
     b.images.lines.truncate(1);
     assert!(!render(&b).contains("没标「表情」的图也可能是表情包"));
     // Stickers alone, aimed at nobody: the turn says words are off.
