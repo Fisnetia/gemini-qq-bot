@@ -391,6 +391,14 @@ impl TurnExecutor {
         // id nothing will ever release.
         let released = coverage.event_ids();
         let _ = self.store.release_events(&released).await;
+        // A bare refusal from a long session is a rotation, not a failure: the
+        // next session spawns fine and only needs a shorter transcript. Walking
+        // the ladder for it parked a busy group for 15 minutes while every
+        // message piled up unread (2026-12-13), and the ten clean rounds that
+        // reset the ladder never came between rotations.
+        if reason == ROTATE_REASON_BARE_REFUSAL {
+            return TurnResult::BadOutput;
+        }
         // Consecutive retirements walk the respawn ladder; the deadline is what
         // keeps a group that fails on every spawn from burning one PTY per tick.
         let (tier, until) = if error_class == ErrorClass::ContentFiltered.as_str() {

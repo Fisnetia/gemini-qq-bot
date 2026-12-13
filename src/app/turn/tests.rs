@@ -1608,6 +1608,61 @@ async fn spontaneous_failure_retirement_preserves_inserted_human_rows() {
 }
 
 #[tokio::test]
+async fn a_bare_refusal_rotation_leaves_the_group_free_to_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let (executor, store) = executor_fixture(&dir).await;
+    let human = claimed_job(&store, &[message("human", "555", "hello", 0)]).await;
+    let coverage = ResidentCoverage {
+        batches: vec![ResidentDelivery {
+            batch_id: human.batch_id.clone(),
+            event_ids: human.event_ids.clone(),
+            newest: crate::now_unix(),
+            privileged: human.privileged,
+        }],
+    };
+    let call = store
+        .start_call("1", "100", &human.batch_id, crate::now_unix())
+        .await
+        .unwrap();
+    let result = executor
+        .retire_resident(
+            &executor.resident,
+            &human,
+            &call,
+            ROTATE_REASON_BARE_REFUSAL,
+            "agent_failed",
+            &coverage,
+        )
+        .await;
+    assert_eq!(result, TurnResult::BadOutput);
+    assert_eq!(
+        executor
+            .resident
+            .backoff_until("100", crate::now_unix())
+            .await,
+        None,
+        "轮换不该让群进冷却"
+    );
+    assert_eq!(
+        store
+            .pending_for_group("1", "100")
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.id)
+            .collect::<Vec<_>>(),
+        human.event_ids,
+        "这批消息要放回去给新会话读"
+    );
+    let audits = sqlx::query_scalar::<_, String>("SELECT action FROM audit_events")
+        .fetch_all(store.pool())
+        .await
+        .unwrap();
+    assert!(audits.iter().any(|a| a == "resident.session.retired.g100.bare_refusal"));
+    assert!(!audits.iter().any(|a| a.starts_with("resident.session.backoff.g100")));
+}
+
+#[tokio::test]
 async fn spontaneous_failure_restart_preserves_only_human_claims() {
     let dir = tempfile::tempdir().unwrap();
     let (executor, store) = executor_fixture(&dir).await;

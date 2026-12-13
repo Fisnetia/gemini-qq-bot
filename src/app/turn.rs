@@ -132,6 +132,10 @@ pub struct TurnExecutor {
 /// 40 is past a normal conversation and before that decay.
 const RESIDENT_STEP_ROTATE_LIMIT: i64 = 40;
 
+/// Retirement reason for a deep session that answered with a bare refusal.
+/// It rotates the session without arming the respawn backoff.
+const ROTATE_REASON_BARE_REFUSAL: &str = "bare_refusal";
+
 /// Tuning for the resident path. Defaults match the brief and the `FileConfig`
 /// defaults.
 #[derive(Debug, Clone, Copy, PartialEq)]

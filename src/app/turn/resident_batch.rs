@@ -519,7 +519,7 @@ impl TurnExecutor {
                                 manager,
                                 job,
                                 &call_id,
-                                "bare_refusal",
+                                ROTATE_REASON_BARE_REFUSAL,
                                 ErrorClass::AgentFailed.as_str(),
                                 &coverage,
                             )
@@ -1090,7 +1090,7 @@ impl TurnExecutor {
                     manager,
                     job,
                     call_id,
-                    "bare_refusal",
+                    ROTATE_REASON_BARE_REFUSAL,
                     ErrorClass::AgentFailed.as_str(),
                     coverage,
                 )
