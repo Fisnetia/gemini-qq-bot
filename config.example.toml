@@ -36,6 +36,8 @@ bot_id = ""
 # 攒批窗口：静默多少秒算一批、单批最长等待、最多条数/字数/图片数。
 quiet_window_seconds = 8
 max_batch_age_seconds = 45
+# 群里没人 @ 或叫她时，等最后一条消息后安静这么久再读，0 关闭
+ambient_quiet_seconds = 10
 max_batch_messages = 30
 max_batch_chars = 6000
 max_batch_images = 6

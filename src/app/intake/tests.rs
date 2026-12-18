@@ -13,6 +13,7 @@ fn limits() -> IntakeLimits {
     IntakeLimits {
         quiet_seconds: 5,
         max_age_seconds: 30,
+        ambient_quiet_seconds: 0,
         batch: BatchLimits::default(),
         hourly_call_budget: 60,
         flood_enabled: true,
@@ -376,6 +377,52 @@ async fn burst_floor_then_flush() {
         .await;
     assert_eq!(jobs.len(), 1);
     assert_eq!(jobs[0].event_ids.len(), 1);
+}
+
+/// The default fixture with the group quiet wait switched on.
+async fn intake_with_ambient_quiet(seconds: i64) -> (Intake, Arc<SqliteStore>, tempfile::TempDir) {
+    let (_, store, dir) = intake().await;
+    let mut limits = limits();
+    limits.ambient_quiet_seconds = seconds;
+    (
+        Intake::new(
+            Arc::clone(&store),
+            BOT.to_string(),
+            OWNER.to_string(),
+            limits,
+        ),
+        store,
+        dir,
+    )
+}
+
+#[tokio::test]
+async fn an_unaddressed_run_waits_for_the_group_to_go_quiet() {
+    let (intake, store, _dir) = intake_with_ambient_quiet(10).await;
+    store.ensure_group(BOT, "500", 0).await.expect("建群");
+    intake.handle(&group_event("500", "7", "1", "看图")).await;
+    let arrived = store.pending_for_group(BOT, "500").await.expect("读")[0].received_at;
+    assert!(
+        intake.flush_tick(arrived + 2).await.is_empty(),
+        "没人叫她，群里刚说完话，先别接"
+    );
+    assert!(intake.flush_tick(arrived + 9).await.is_empty());
+    let jobs = intake.flush_tick(arrived + 10).await;
+    assert_eq!(jobs.len(), 1, "安静十秒后一起读");
+}
+
+#[tokio::test]
+async fn an_addressed_message_skips_the_quiet_wait() {
+    let (intake, store, _dir) = intake_with_ambient_quiet(10).await;
+    store.ensure_group(BOT, "500", 0).await.expect("建群");
+    intake
+        .handle(&group_event_mentioning_bot("500", "7", "1", "在吗"))
+        .await;
+    let arrived = store.pending_for_group(BOT, "500").await.expect("读")[0].received_at;
+    let jobs = intake
+        .flush_tick(arrived + crate::app::preflight::MIN_BURST_SECONDS)
+        .await;
+    assert_eq!(jobs.len(), 1, "有人 @ 她就照常快回");
 }
 
 #[tokio::test]

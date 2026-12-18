@@ -72,6 +72,10 @@ pub struct FileConfig {
     pub quiet_window_seconds: u64,
     /// Hard upper bound from the first message of a batch.
     pub max_batch_age_seconds: u64,
+    /// In a group, a window nobody addressed to her waits this long after
+    /// the last message before she reads it, so a run of messages lands as
+    /// one turn. Addressed windows skip the wait; 0 turns it off.
+    pub ambient_quiet_seconds: u64,
     /// Max messages per batch.
     pub max_batch_messages: usize,
     /// Max characters per batch.
@@ -195,6 +199,7 @@ impl Default for FileConfig {
             bot_id: String::new(),
             quiet_window_seconds: 3,
             max_batch_age_seconds: 30,
+            ambient_quiet_seconds: 10,
             max_batch_messages: 50,
             max_batch_chars: 8_000,
             max_batch_images: 4,

@@ -51,6 +51,8 @@ pub enum IntakeOutcome {
 pub struct IntakeLimits {
     pub quiet_seconds: i64,
     pub max_age_seconds: i64,
+    /// Quiet wait for an unaddressed group window (see `ambient_quiet_seconds`).
+    pub ambient_quiet_seconds: i64,
     pub batch: BatchLimits,
     /// Per-group cap on agent calls started per rolling hour; 0 disables it.
     pub hourly_call_budget: u32,
@@ -63,6 +65,7 @@ impl IntakeLimits {
         Self {
             quiet_seconds: config.quiet_window().as_secs() as i64,
             max_age_seconds: config.max_batch_age().as_secs() as i64,
+            ambient_quiet_seconds: config.file.ambient_quiet_seconds as i64,
             batch: BatchLimits {
                 max_messages: config.file.max_batch_messages,
                 max_chars: config.file.max_batch_chars,
@@ -1221,6 +1224,16 @@ impl Intake {
                     if at_ceiling {
                         self.record_cadence(&group.group_id, "ceiling", now).await;
                         (true, true)
+                    } else if !effective_addressed
+                        && now - last_activity < self.limits.ambient_quiet_seconds
+                    {
+                        // Nobody called her: let the run of messages finish
+                        // before she reads it, instead of a turn per picture
+                        // (2026-12-18, owner asked for 10 s). The ceiling
+                        // above still caps the wait.
+                        self.record_cadence(&group.group_id, "wait.ambient_quiet", now)
+                            .await;
+                        (false, false)
                     } else {
                         let (ready, reason) =
                             self.burst_may_hand_over(&group.group_id, &rows).await;

@@ -233,6 +233,7 @@ npm run build        # 产物在 web/dist/
 | 配置 | 说明 |
 |---|---|
 | `quiet_window_seconds` / `max_batch_age_seconds` | 攒批静默窗口 / 单批最长等待 |
+| `ambient_quiet_seconds` | 群里没人叫她时，等安静多少秒再读（默认 10，0 关闭） |
 | `max_batch_messages` / `max_batch_chars` / `max_batch_images` | 单批条数 / 字数 / 图片数上限 |
 | `agent_concurrency` / `agent_timeout_seconds` | 全局并发轮次 / 单轮超时 |
 | `hourly_call_budget` | 全群合计的每小时调用保险丝 |
