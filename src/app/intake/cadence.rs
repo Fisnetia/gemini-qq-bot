@@ -92,6 +92,7 @@ impl Intake {
         let mut senders: HashMap<i64, (String, bool)> = HashMap::new();
         let mut spans: Vec<(i64, i64, bool, bool)> = Vec::new();
         let mut any_addressed = false;
+        let mut any_called = false;
         let mut any_strict = false;
         let mut strict_ids: std::collections::HashSet<i64> = std::collections::HashSet::new();
         for row in rows {
@@ -117,12 +118,13 @@ impl Intake {
             }
             // Full addressing widens strict with the owner and a
             // text name-call; it is what exempts a batch at the
-            // other tiers.
-            let mut addressed = strict || from_owner;
-            if !addressed && text_names_bot(&message.text, &self.call_names) {
-                addressed = true;
-            }
+            // other tiers (damper, ambient gate). `called` omits the
+            // owner role so an unaddressed owner run still waits for
+            // `ambient_quiet_seconds` and refreshes it on each message.
+            let called = strict || text_names_bot(&message.text, &self.call_names);
+            let addressed = called || from_owner;
             any_addressed |= addressed;
+            any_called |= called;
             any_strict |= strict;
             if strict {
                 strict_ids.insert(row.id);
@@ -164,6 +166,7 @@ impl Intake {
             primary,
             pending_from_primary,
             addressed: any_addressed,
+            called_bot: any_called,
             strict_addressed: any_strict,
             strict_ids,
             senders,

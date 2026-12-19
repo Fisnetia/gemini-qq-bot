@@ -426,6 +426,54 @@ async fn an_addressed_message_skips_the_quiet_wait() {
 }
 
 #[tokio::test]
+async fn an_unaddressed_owner_run_waits_and_refreshes_the_quiet_window() {
+    let (intake, store, _dir) = intake_with_ambient_quiet(10).await;
+    store.ensure_group(BOT, "500", 0).await.expect("建群");
+    intake
+        .handle(&group_event("500", OWNER, "1", "第一句"))
+        .await;
+    let arrived = store.pending_for_group(BOT, "500").await.expect("读")[0].received_at;
+    assert!(
+        intake.flush_tick(arrived + 2).await.is_empty(),
+        "主人没 @ 她也要等静默窗口"
+    );
+    assert!(intake.flush_tick(arrived + 9).await.is_empty());
+
+    intake
+        .handle(&group_event("500", OWNER, "2", "第二句"))
+        .await;
+    sqlx::query("UPDATE pending_events SET received_at = ? WHERE message_id = ?")
+        .bind(arrived + 7)
+        .bind("2")
+        .execute(store.pool())
+        .await
+        .expect("改时间戳");
+
+    assert!(
+        intake.flush_tick(arrived + 10).await.is_empty(),
+        "新消息到达应刷新静默计时，而不是按第一条放行"
+    );
+    assert!(intake.flush_tick(arrived + 16).await.is_empty());
+    let jobs = intake.flush_tick(arrived + 17).await;
+    assert_eq!(jobs.len(), 1, "安静十秒后合并成一批");
+    assert_eq!(jobs[0].event_ids.len(), 2, "两条消息应在同一批里");
+}
+
+#[tokio::test]
+async fn an_owner_mentioning_bot_still_skips_the_quiet_wait() {
+    let (intake, store, _dir) = intake_with_ambient_quiet(10).await;
+    store.ensure_group(BOT, "500", 0).await.expect("建群");
+    intake
+        .handle(&group_event_mentioning_bot("500", OWNER, "1", "在吗"))
+        .await;
+    let arrived = store.pending_for_group(BOT, "500").await.expect("读")[0].received_at;
+    let jobs = intake
+        .flush_tick(arrived + crate::app::preflight::MIN_BURST_SECONDS)
+        .await;
+    assert_eq!(jobs.len(), 1, "主人明确 @ 她时仍快回");
+}
+
+#[tokio::test]
 async fn flush_skips_a_group_whose_turn_is_already_running() {
     let (intake, store, _dir) = intake().await;
     let running = Arc::new(crate::app::turn::RunningTurns::new());

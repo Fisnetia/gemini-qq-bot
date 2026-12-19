@@ -149,9 +149,12 @@ impl TurnExecutor {
                 .await;
             return TurnResult::DeferredProxy;
         }
-        let result = self
-            .run_resident_batch(job, &group, now, turn_started, insert_batches)
-            .await;
+        let result = {
+            let _running =
+                RunningTurnGuard::register(&self.running_turns, &job.group_id, crate::now_unix());
+            self.run_resident_batch(job, &group, now, turn_started, insert_batches)
+                .await
+        };
         // Close whichever input generation this batch last confirmed. An older
         // completion must never disarm a different batch's replacement arm.
         if let Ok(Some(arm)) = self.store.armed_turn(&job.group_id).await

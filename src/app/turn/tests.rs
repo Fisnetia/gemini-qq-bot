@@ -324,6 +324,18 @@ fn running_turns_registry_tracks_registered_groups() {
 }
 
 #[test]
+fn running_turn_guard_deregisters_on_drop() {
+    let registry = Arc::new(RunningTurns::new());
+    {
+        let _guard = RunningTurnGuard::register(&registry, "100", 1234);
+        assert!(registry.contains("100"));
+        assert_eq!(registry.snapshot(), vec![("100".to_string(), 1234)]);
+    }
+    assert!(!registry.contains("100"));
+    assert!(registry.snapshot().is_empty());
+}
+
+#[test]
 fn the_conversation_cap_is_off_unless_explicitly_set() {
     // Agy compacts its own transcript, so the default must not recycle a session.
     assert_eq!(CONVERSATION_TURN_LIMIT, 0);

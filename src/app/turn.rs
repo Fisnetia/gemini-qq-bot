@@ -557,6 +557,29 @@ impl RunningTurns {
     }
 }
 
+/// RAII registration for [`RunningTurns`] so early returns or cancellations
+/// cannot leave a group stuck marked as running.
+pub(super) struct RunningTurnGuard {
+    registry: Arc<RunningTurns>,
+    group_id: String,
+}
+
+impl RunningTurnGuard {
+    pub(super) fn register(registry: &Arc<RunningTurns>, group_id: &str, started_at: i64) -> Self {
+        registry.register(group_id, started_at);
+        Self {
+            registry: Arc::clone(registry),
+            group_id: group_id.to_string(),
+        }
+    }
+}
+
+impl Drop for RunningTurnGuard {
+    fn drop(&mut self) {
+        self.registry.deregister(&self.group_id);
+    }
+}
+
 /// Rebuild the business messages from stored pending payloads.
 pub fn messages_from_payloads(payloads: &[String]) -> Vec<IncomingMessage> {
     payloads

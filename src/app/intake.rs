@@ -184,6 +184,11 @@ struct DamperShape {
     pending_from_primary: usize,
     /// Whether anything in the batch addresses the bot directly.
     addressed: bool,
+    /// Whether anything in the batch called the bot directly (@, reply to
+    /// her, or a configured call name), excluding the owner role by itself.
+    /// Used so an unaddressed owner burst waits and refreshes `ambient_quiet_seconds`
+    /// like everyone else instead of firing after `MIN_BURST_SECONDS`.
+    called_bot: bool,
     /// Whether anything in the batch strictly addresses the bot
     /// (an @ or a reply to her) — the only trigger the
     /// addressed_only tier answers to.
@@ -1224,12 +1229,12 @@ impl Intake {
                     if at_ceiling {
                         self.record_cadence(&group.group_id, "ceiling", now).await;
                         (true, true)
-                    } else if !effective_addressed
+                    } else if !shape.called_bot
                         && now - last_activity < self.limits.ambient_quiet_seconds
                     {
                         // Nobody called her: let the run of messages finish
-                        // before she reads it, instead of a turn per picture
-                        // (2026-12-18, owner asked for 10 s). The ceiling
+                        // before she reads it, instead of a turn per message
+                        // (including unaddressed owner bursts). The ceiling
                         // above still caps the wait.
                         self.record_cadence(&group.group_id, "wait.ambient_quiet", now)
                             .await;
