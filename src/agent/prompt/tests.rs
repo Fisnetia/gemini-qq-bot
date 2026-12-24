@@ -100,6 +100,26 @@ fn memory_card_distrusts_joke_attribution() {
     assert!(card.contains("你自己说过的话更不算证据"), "got: {card}");
 }
 
+#[test]
+fn unaddressed_turns_default_to_silence_including_owner() {
+    for card in [
+        agents_md(),
+        agents_md_for(crate::config::OutputChannel::Mcp),
+    ] {
+        assert!(
+            card.contains("默认潜水（should_reply=false），主人也一样"),
+            "got: {card}"
+        );
+        assert!(
+            !card.contains("哪怕只是随口一句"),
+            "owner casual-chat boost should be removed: {card}"
+        );
+    }
+    let mcp_quick = super::cards::contract_card_mcp("tok");
+    assert!(mcp_quick.contains("主人也一样"), "got: {mcp_quick}");
+    assert!(CONTRACT_CARD.contains("主人也一样"), "got: {CONTRACT_CARD}");
+}
+
 /// [img-aware] Both channels' cards must state drawing as her own
 /// capability. The generate_image tool sat in tools/list from the
 /// start, but nothing in her standing instructions said she can draw,
