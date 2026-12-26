@@ -107,7 +107,7 @@ fn unaddressed_turns_default_to_silence_including_owner() {
         agents_md_for(crate::config::OutputChannel::Mcp),
     ] {
         assert!(
-            card.contains("默认潜水（should_reply=false），主人也一样"),
+            card.contains("偏安静但不装死（主人也一样）") && card.contains("20%–25%"),
             "got: {card}"
         );
         assert!(
